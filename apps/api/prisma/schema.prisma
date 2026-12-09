@@ -1,0 +1,284 @@
+// Orders module schema. See docs/01-domain-design.md for the rules behind each field.
+// CHECK constraints that Prisma cannot express live in the hand-written migration
+// `*_check_constraints`.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+  // Compiled output is plain .js; the default ".ts" specifiers would not resolve at runtime.
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────
+
+enum Country {
+  GB
+  IE
+}
+
+enum Currency {
+  GBP
+  EUR
+}
+
+enum ProductCategory {
+  furniture
+  electronics
+}
+
+enum OrderStatus {
+  pending_payment
+  confirmed
+  cancelled
+  refunded
+}
+
+enum PaymentStatus {
+  pending
+  failed
+  paid
+  expired
+  refund_pending
+  refunded
+}
+
+enum PaymentOutcome {
+  succeeded
+  failed
+}
+
+enum RefundStatus {
+  pending
+  succeeded
+  failed
+}
+
+enum NotificationType {
+  order_confirmation
+  refund_confirmation
+}
+
+enum NotificationStatus {
+  pending
+  sent
+  failed
+}
+
+// ─── Existing entities (owned by other modules) ─────────────────────────────
+
+model Customer {
+  id                   String   @id
+  name                 String
+  /// Stored lower-cased; looked up with lower(trim(input)).
+  email                String   @unique
+  deliveryCountry      Country  @map("delivery_country")
+  orderCurrency        Currency @map("order_currency")
+  completedOrdersCount Int      @default(0) @map("completed_orders_count")
+  abandonedOrdersCount Int      @default(0) @map("abandoned_orders_count")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  discountCoupons DiscountCoupon[]
+  orders          Order[]
+
+  @@map("customers")
+}
+
+model DiscountCoupon {
+  id                 String           @id @default(uuid()) @db.Uuid
+  customerId         String           @map("customer_id")
+  code               String
+  expired            Boolean          @default(false)
+  discountPercentage Decimal          @map("discount_percentage") @db.Decimal(5, 2)
+  category           ProductCategory?
+  /// Set while an unpaid order holds the coupon (single-use reservation).
+  reservedByOrderId  String?          @unique @map("reserved_by_order_id") @db.Uuid
+  /// Set when the holding order is paid. Never cleared (refund does not reinstate).
+  redeemedByOrderId  String?          @unique @map("redeemed_by_order_id") @db.Uuid
+  redeemedAt         DateTime?        @map("redeemed_at") @db.Timestamptz(3)
+
+  customer Customer @relation(fields: [customerId], references: [id])
+  orders   Order[]  @relation("OrderCoupon")
+
+  @@unique([customerId, code])
+  @@map("discount_coupons")
+}
+
+model Product {
+  id                          String           @id
+  name                        String
+  shortDescription            String           @map("short_description")
+  /// Negative only for backorderable products: the backordered quantity.
+  inStock                     Int              @map("in_stock")
+  allowSellingWhenOutOfStock  Boolean          @default(false) @map("allow_selling_when_out_of_stock")
+  category                    ProductCategory?
+  /// Net price (excl. VAT) in pence. Null = not sold in GBP.
+  priceGbpMinor               Int?             @map("price_gbp_minor")
+  /// Net price (excl. VAT) in cents. Null = not sold in EUR.
+  priceEurMinor               Int?             @map("price_eur_minor")
+  createdAt                   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  orderItems OrderItem[]
+
+  @@map("products")
+}
+
+// ─── Orders module ──────────────────────────────────────────────────────────
+
+model Order {
+  id                 String           @id @default(uuid()) @db.Uuid
+  /// Human-readable sequential number shown to customers.
+  orderNumber        Int              @unique @default(autoincrement()) @map("order_number")
+  customerId         String           @map("customer_id")
+  customerEmail      String           @map("customer_email")
+  customerName       String           @map("customer_name")
+  deliveryCountry    Country          @map("delivery_country")
+  currency           Currency
+  orderStatus        OrderStatus      @default(pending_payment) @map("order_status")
+  paymentStatus      PaymentStatus    @default(pending) @map("payment_status")
+  vatRateBp          Int              @map("vat_rate_bp")
+  couponId           String?          @map("coupon_id") @db.Uuid
+  couponCode         String?          @map("coupon_code")
+  couponPercentageBp Int?             @map("coupon_percentage_bp")
+  couponCategory     ProductCategory? @map("coupon_category")
+  subtotalMinor      Int              @map("subtotal_minor")
+  discountMinor      Int              @map("discount_minor")
+  netMinor           Int              @map("net_minor")
+  vatMinor           Int              @map("vat_minor")
+  totalMinor         Int              @map("total_minor")
+  expiresAt          DateTime         @map("expires_at") @db.Timestamptz(3)
+  paidAt             DateTime?        @map("paid_at") @db.Timestamptz(3)
+  expiredAt          DateTime?        @map("expired_at") @db.Timestamptz(3)
+  refundedAt         DateTime?        @map("refunded_at") @db.Timestamptz(3)
+  idempotencyKey     String?          @unique @map("idempotency_key")
+  /// Incremented on every status transition.
+  version            Int              @default(0)
+  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer           Customer             @relation(fields: [customerId], references: [id])
+  coupon             DiscountCoupon?      @relation("OrderCoupon", fields: [couponId], references: [id])
+  items              OrderItem[]
+  paymentAttempts    PaymentAttempt[]
+  refund             Refund?
+  emailNotifications EmailNotification[]
+  events             OrderEvent[]
+
+  @@index([customerId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  /// Expiry sweeper: payment_status IN (pending, failed) AND expires_at <= now()
+  @@index([paymentStatus, expiresAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  id                String           @id @default(uuid()) @db.Uuid
+  orderId           String           @map("order_id") @db.Uuid
+  productId         String           @map("product_id")
+  productName       String           @map("product_name")
+  productCategory   ProductCategory? @map("product_category")
+  unitPriceMinor    Int              @map("unit_price_minor")
+  quantity          Int
+  lineSubtotalMinor Int              @map("line_subtotal_minor")
+  lineDiscountMinor Int              @map("line_discount_minor")
+  lineNetMinor      Int              @map("line_net_minor")
+  lineVatMinor      Int              @map("line_vat_minor")
+  lineTotalMinor    Int              @map("line_total_minor")
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id])
+
+  @@unique([orderId, productId])
+  @@map("order_items")
+}
+
+model PaymentAttempt {
+  id                String         @id @default(uuid()) @db.Uuid
+  orderId           String         @map("order_id") @db.Uuid
+  outcome           PaymentOutcome
+  failureReason     String?        @map("failure_reason")
+  amountMinor       Int            @map("amount_minor")
+  currency          Currency
+  providerReference String?        @map("provider_reference")
+  idempotencyKey    String?        @unique @map("idempotency_key")
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("payment_attempts")
+}
+
+/// One refund record per order (full refunds only). A failed refund is re-requested
+/// by resetting the same row to `pending`.
+model Refund {
+  id                String       @id @default(uuid()) @db.Uuid
+  orderId           String       @unique @map("order_id") @db.Uuid
+  amountMinor       Int          @map("amount_minor")
+  currency          Currency
+  status            RefundStatus @default(pending)
+  attempts          Int          @default(0)
+  lastError         String?      @map("last_error")
+  providerReference String?      @map("provider_reference")
+  requestedAt       DateTime     @default(now()) @map("requested_at") @db.Timestamptz(3)
+  completedAt       DateTime?    @map("completed_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("refunds")
+}
+
+/// Transactional outbox: written in the same transaction as the state change,
+/// published to the queue by the relay.
+model OutboxEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  type        String
+  aggregateId String    @map("aggregate_id") @db.Uuid
+  payload     Json
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}
+
+model EmailNotification {
+  id        String             @id @default(uuid()) @db.Uuid
+  orderId   String             @map("order_id") @db.Uuid
+  type      NotificationType
+  recipient String
+  status    NotificationStatus @default(pending)
+  attempts  Int                @default(0)
+  lastError String?            @map("last_error")
+  sentAt    DateTime?          @map("sent_at") @db.Timestamptz(3)
+  createdAt DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  /// At most one email of each type per order (duplicate suppression).
+  @@unique([orderId, type])
+  @@map("email_notifications")
+}
+
+/// Append-only audit log rendered as the order timeline.
+model OrderEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  orderId    String   @map("order_id") @db.Uuid
+  type       String
+  fromStatus String?  @map("from_status")
+  toStatus   String?  @map("to_status")
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("order_events")
+}

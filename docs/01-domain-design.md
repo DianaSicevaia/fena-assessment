@@ -1,0 +1,404 @@
+# 01 — Orders Module: Domain & Data Design
+
+Status: **draft for review**. This document fixes the domain model, business rules and
+data schema before any code is written. Open questions for the Product Manager are
+collected in §9; every assumption below is marked **[A#]** so it can be traced to the
+README later.
+
+---
+
+## 1. Scope
+
+In scope: order creation (with coupon, VAT, stock), simulated payments, automatic
+expiry after 10 minutes, order confirmation email, full refunds, order list/detail.
+
+Out of scope (owned by other modules or by the brief): customer & product management,
+authentication, partial refunds, fulfilment/shipping, real payment/email providers.
+
+The Orders module **reads** customers and products and **writes** to them only where a
+business rule requires it (stock levels, coupon usage, order counters).
+
+---
+
+## 2. Glossary
+
+| Term | Meaning |
+|---|---|
+| Minor units | Integer amount in pence / cents. All money is stored and computed as integers. |
+| Net | Amount excluding VAT (catalogue prices are net). |
+| bp (basis points) | 1/100 of a percent. 20% = 2000 bp. Used to keep percentages integer. |
+| Reservation | Stock and coupon held by an unpaid order until it is paid or expires. |
+| Payment window | 10 minutes from order creation (`expires_at`). |
+
+---
+
+## 3. Business rules
+
+### 3.1 Customer identification
+- The customer is identified by **email** entered at checkout; lookup is
+  case-insensitive and whitespace-trimmed. Unknown email → order is rejected (`404 CUSTOMER_NOT_FOUND`).
+- **[A1]** No authentication exists, so the email is the only identity. Order details are
+  addressed by an unguessable UUID; the order list is filtered by email. In production
+  this sits behind auth (see production-readiness notes).
+
+### 3.2 Currency, country and price
+- Order currency = `customer.orderCurrency`; delivery country = `customer.deliveryCountry`.
+  Both are copied onto the order (snapshot).
+- **[A2]** Any country/currency combination is allowed (e.g. an IE customer paying in GBP):
+  currency selects the price list, country selects the VAT rate.
+- Unit price = `product.priceList[gbpMinor | eurMinor]`.
+- **[A3]** A product with **no price in the customer's currency cannot be ordered** in that
+  currency (`422 PRODUCT_NOT_AVAILABLE_IN_CURRENCY`). The catalogue shows it as unavailable
+  for the selected currency.
+
+### 3.3 Line items
+- An order has 1..50 lines; quantity is an integer 1..99 per line.
+- Duplicate product IDs in a request are merged into one line.
+- **[A4]** Limits are sanity limits (also keep integer maths far below `2^53`), not business rules.
+
+### 3.4 Stock
+- **[A5] Stock is reserved at order creation**, not at payment. The 10-minute payment window
+  exists precisely to bound how long stock is held; reserving at payment would allow two
+  customers to pay for the last unit.
+- Reservation is an atomic conditional decrement per product:
+  ```sql
+  UPDATE products
+     SET in_stock = in_stock - $qty
+   WHERE id = $id
+     AND (in_stock >= $qty OR allow_selling_when_out_of_stock)
+  ```
+  0 rows updated → `409 INSUFFICIENT_STOCK` and the whole order transaction rolls back.
+  Products are updated **in ascending id order** to avoid deadlocks between concurrent orders.
+- **[A6]** For `allowSellingWhenOutOfStock = true`, stock may go **negative**; the negative value
+  is the backordered quantity. This keeps release logic symmetric (always `+ qty`).
+- Stock is **released** (`+ qty`) when the order expires and when it is refunded **[A7]**
+  (no fulfilment exists, so a refunded order's goods are considered never shipped).
+- A failed payment attempt does **not** release stock: the customer may retry within the window.
+
+### 3.5 Discount coupons
+- Coupons belong to a customer (`customer.discountCoupons`); the customer enters a **code**
+  at checkout. At most **one coupon per order**.
+- A coupon is eligible when **all** hold:
+  1. it belongs to the ordering customer (match by code, case-insensitive);
+  2. `expired = false`;
+  3. it is not redeemed and not reserved by another unpaid order;
+  4. `0 < discountPercentage <= 100`;
+  5. if `category` is set, the order contains at least one product of that category.
+- `category = null` → discount applies to every line; otherwise only to lines of that category.
+- **[A8] Coupons are single-use.** Lifecycle mirrors stock:
+  reserved at order creation → **redeemed** on successful payment → **released** on expiry.
+- **[A9]** A refund does **not** reinstate the coupon (prevents reuse loops; PM to confirm).
+- Ineligible coupon → order is rejected with a specific reason (`COUPON_NOT_FOUND`,
+  `COUPON_EXPIRED`, `COUPON_ALREADY_USED`, `COUPON_NOT_APPLICABLE`) rather than silently ignored,
+  so the customer sees why. The quote endpoint returns the same errors before submission.
+
+### 3.6 VAT
+- Standard rates **[A10]**: **GB 20%** (2000 bp), **IE 23%** (2300 bp). Kept in a config map
+  (`VAT_RATES_BP`), and the applied rate is snapshotted onto the order so historic orders never
+  change if a rate changes.
+- VAT is charged on the **net amount after discount** (UK/IE treat a discount given at the
+  point of sale as reducing the taxable amount).
+
+### 3.7 Calculation and rounding
+Per line, in integers:
+
+```
+line_subtotal = unit_price × quantity
+line_discount = eligible ? roundHalfUp(line_subtotal × coupon_bp / 10000) : 0
+line_net      = line_subtotal − line_discount
+line_vat      = roundHalfUp(line_net × vat_bp / 10000)
+line_total    = line_net + line_vat
+```
+Order totals are the **sums of line values** (`subtotal`, `discount`, `net`, `vat`, `total`).
+
+- **[A11]** Rounding is per line, half-up. Lines therefore always add up exactly to the totals
+  shown to the customer and in the email (HMRC and Revenue accept line-level rounding).
+- **[A12]** Coupon percentages are converted to bp, so up to 2 decimal places are supported
+  (e.g. 12.5%).
+- **[A13]** A 100% coupon gives `total = 0`; the order still goes through the (simulated) payment step
+  to keep one flow.
+
+Worked example (GB, GBP, coupon 10% `furniture`):
+
+| Line | Unit | Qty | Subtotal | Discount | Net | VAT 20% | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Chair (furniture) | 100.00 | 2 | 200.00 | 20.00 | 180.00 | 36.00 | 216.00 |
+| Laptop (electronics) | 500.00 | 1 | 500.00 | 0.00 | 500.00 | 100.00 | 600.00 |
+| **Order** | | | **700.00** | **20.00** | **680.00** | **136.00** | **816.00** |
+
+### 3.8 Snapshots and immutability
+An order copies everything needed to reproduce it: customer name/email, country, currency,
+VAT rate, coupon code/percentage/category, and per line the product name, category and unit
+price. **Monetary fields are immutable after creation**; only statuses and timestamps change.
+
+### 3.9 Customer counters
+- **[A14]** `completedOrdersCount += 1` on successful payment; `-= 1` on completed refund
+  (a refunded order is no longer a completed purchase).
+- **[A15]** `abandonedOrdersCount += 1` when an order expires unpaid.
+- Counters are updated in the same transaction as the status change.
+
+---
+
+## 4. Status model
+
+The brief asks for both **order** and **payment** status. They answer different questions:
+*order status* — where the purchase is in its business lifecycle; *payment status* — what
+happened to the money. Both are changed together, in one transaction, by a single state
+machine function, so they cannot diverge.
+
+### 4.1 Values
+
+| Order status | Meaning |
+|---|---|
+| `pending_payment` | Created, stock/coupon reserved, awaiting payment |
+| `confirmed` | Paid |
+| `cancelled` | Payment window elapsed; reservations released |
+| `refunded` | Fully refunded |
+
+| Payment status | Meaning |
+|---|---|
+| `pending` | No attempt yet |
+| `failed` | Last attempt failed; retry allowed until `expires_at` |
+| `paid` | Payment succeeded |
+| `expired` | Unpaid for 10 minutes (required by the brief) |
+| `refund_pending` | Refund requested, being processed |
+| `refunded` | Refund completed |
+
+### 4.2 Transitions
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending : create order
+    pending --> failed : attempt fails
+    failed --> failed : attempt fails
+    pending --> paid : attempt succeeds
+    failed --> paid : attempt succeeds
+    pending --> expired : now ≥ expires_at
+    failed --> expired : now ≥ expires_at
+    paid --> refund_pending : refund requested
+    refund_pending --> refunded : provider confirms
+    refund_pending --> paid : refund failed after retries
+    expired --> [*]
+    refunded --> [*]
+```
+
+| Event | Order status | Payment status | Side effects (same transaction) |
+|---|---|---|---|
+| Create | `pending_payment` | `pending` | reserve stock, reserve coupon, set `expires_at = created_at + 10 min` |
+| Payment attempt fails | `pending_payment` | `failed` | record attempt |
+| Payment attempt succeeds | `confirmed` | `paid` | record attempt, redeem coupon, `completed += 1`, outbox `OrderPaid` |
+| Window elapses | `cancelled` | `expired` | release stock, release coupon, `abandoned += 1` |
+| Refund requested | `confirmed` | `refund_pending` | create refund record, outbox `RefundRequested` |
+| Refund succeeds | `refunded` | `refunded` | release stock, `completed -= 1`, outbox `OrderRefunded` |
+| Refund fails (final) | `confirmed` | `paid` | refund record `failed`; customer may request again |
+
+### 4.3 Concurrency guarantees
+Every transition is a **conditional update** that only succeeds from an allowed state:
+
+```sql
+-- pay
+UPDATE orders SET payment_status='paid', order_status='confirmed', paid_at=now(), version=version+1
+ WHERE id=$1 AND payment_status IN ('pending','failed') AND expires_at > now();
+-- expire
+UPDATE orders SET payment_status='expired', order_status='cancelled', expired_at=now(), version=version+1
+ WHERE id=$1 AND payment_status IN ('pending','failed') AND expires_at <= now();
+```
+
+- **Pay vs. expire at the 10-minute boundary:** both statements are guarded by `expires_at`
+  with the database clock, so exactly one can win. A payment after `expires_at` is rejected even
+  if the expiry job has not run yet — correctness does not depend on the job's timing.
+- **Double click on "Pay" / "Refund":** the second conditional update affects 0 rows →
+  `409 INVALID_STATE`. `POST` endpoints also accept an `Idempotency-Key` header so a client retry
+  returns the original result instead of an error.
+- **One refund per order:** `refunds.order_id` is UNIQUE. A refund that finally failed is
+  re-requested by resetting the same row to `pending`, guarded by a conditional update.
+
+---
+
+## 5. Background processes
+
+| Process | Trigger | Guarantee |
+|---|---|---|
+| **Expiry sweeper** | Repeatable job every 15 s (BullMQ job scheduler → runs once per tick across all worker instances) | Selects `payment_status IN ('pending','failed') AND expires_at <= now()` in batches with `FOR UPDATE SKIP LOCKED`, applies the *expire* transition. Idempotent; after a restart/outage it simply catches up. |
+| **Outbox relay** | Polls `outbox_events` every 1 s | Publishes unpublished events to the queue (`jobId = event.id` → no duplicates), marks them published. |
+| **Email worker** | `email` queue | Renders and sends via SMTP. Retries with exponential backoff (e.g. 8 attempts, ~1 h total); after the last attempt the notification is marked `failed` (dead letter) and can be re-queued. |
+| **Refund worker** | `refunds` queue | Calls the simulated refund provider, applies *refund succeeds / fails* transition, with retries. |
+
+Why a periodic sweeper rather than one delayed job per order: it needs no per-order state in
+Redis, survives Redis data loss and restarts without special handling, and the business rule
+(no payment after 10 minutes) is already enforced by `expires_at` at payment time. The only cost
+is that the *displayed* status may lag by up to one sweep interval (≤15 s).
+
+Why an outbox: the payment status change and the "send confirmation email" intent are written in
+**one database transaction**. If Redis or the mail server is down, the payment still completes
+and the email is sent later; nothing is lost and email never delays the payment response.
+Delivery is **at-least-once**; `email_notifications (order_id, type)` is unique and checked before
+sending to suppress duplicates in the normal case.
+
+Simulated providers are controlled by env vars (`EMAIL_FAILURE_RATE`, `REFUND_FAILURE_RATE`) so
+retries can be demonstrated locally.
+
+---
+
+## 6. Data schema (PostgreSQL)
+
+Existing structures are normalised: `discountCoupons[]` becomes a table, `priceList` becomes two
+nullable columns. Added fields are marked *(new)*.
+
+```mermaid
+erDiagram
+    customers ||--o{ discount_coupons : owns
+    customers ||--o{ orders : places
+    orders ||--|{ order_items : contains
+    products ||--o{ order_items : "referenced by"
+    orders ||--o{ payment_attempts : has
+    orders ||--o{ refunds : has
+    orders ||--o{ email_notifications : triggers
+    orders ||--o{ order_events : "audit log"
+    discount_coupons |o--o| orders : "reserved / redeemed by"
+```
+
+### 6.1 Existing entities
+
+**customers**
+| Column | Type | Notes |
+|---|---|---|
+| id | text PK | from seed |
+| name | text | |
+| email | text UNIQUE | stored lower-cased (CHECK); lookup uses `lower(trim(input))` |
+| delivery_country | enum `GB`,`IE` | |
+| order_currency | enum `GBP`,`EUR` | |
+| completed_orders_count | int ≥ 0 | |
+| abandoned_orders_count | int ≥ 0 | |
+
+**discount_coupons**
+| Column | Type | Notes |
+|---|---|---|
+| id | uuid PK | *(new)* |
+| customer_id | text FK | |
+| code | text | UNIQUE (customer_id, code); matched case-insensitively |
+| expired | boolean | |
+| discount_percentage | numeric(5,2) | CHECK 0 < x ≤ 100 |
+| category | enum null | `furniture`, `electronics` |
+| reserved_by_order_id | uuid null UNIQUE | *(new)* set while an unpaid order holds it |
+| redeemed_by_order_id | uuid null UNIQUE | *(new)* set on payment |
+| redeemed_at | timestamptz null | *(new)* |
+
+**products**
+| Column | Type | Notes |
+|---|---|---|
+| id | text PK | |
+| name, short_description | text | |
+| in_stock | int | may be negative only for backorderable products [A6] |
+| allow_selling_when_out_of_stock | boolean | |
+| category | enum null | |
+| price_gbp_minor | int null | CHECK ≥ 0 |
+| price_eur_minor | int null | CHECK ≥ 0 |
+
+### 6.2 New entities
+
+**orders**
+| Column | Type | Notes |
+|---|---|---|
+| id | uuid PK | used in URLs |
+| order_number | bigint identity UNIQUE | human-readable `#1042` |
+| customer_id | text FK | |
+| customer_email, customer_name | text | snapshot |
+| delivery_country, currency | enum | snapshot |
+| order_status | enum | §4 |
+| payment_status | enum | §4 |
+| vat_rate_bp | int | snapshot |
+| coupon_id | uuid FK null | |
+| coupon_code, coupon_percentage_bp, coupon_category | null | snapshot |
+| subtotal_minor, discount_minor, net_minor, vat_minor, total_minor | int | CHECK `net = subtotal − discount`, `total = net + vat` |
+| expires_at | timestamptz | created_at + 10 min |
+| paid_at, expired_at, refunded_at | timestamptz null | |
+| idempotency_key | text null UNIQUE | creation retries |
+| version | int | incremented on every transition |
+| created_at, updated_at | timestamptz | |
+
+Indexes: `(customer_id, created_at DESC)` and `(created_at DESC)` for the list;
+`(payment_status, expires_at)` for the sweeper.
+
+**order_items** — `id`, `order_id` FK, `product_id` FK, `product_name`, `product_category`,
+`unit_price_minor`, `quantity` (1..99), `line_subtotal_minor`, `line_discount_minor`,
+`line_net_minor`, `line_vat_minor`, `line_total_minor`; UNIQUE `(order_id, product_id)`.
+
+**payment_attempts** — `id`, `order_id`, `outcome` (`succeeded`/`failed`), `failure_reason`,
+`amount_minor`, `currency`, `provider_reference`, `idempotency_key` UNIQUE null, `created_at`.
+Keeps every attempt for audit even though only the last one affects status.
+
+**refunds** — `id`, `order_id`, `amount_minor` (= order total, full refunds only), `status`
+(`pending`/`succeeded`/`failed`), `attempts`, `last_error`, `provider_reference`,
+`requested_at`, `completed_at`. UNIQUE `(order_id)`.
+
+**outbox_events** — `id` uuid, `type` (`OrderPaid`, `RefundRequested`, `OrderRefunded`),
+`aggregate_id`, `payload` jsonb, `created_at`, `published_at` null. Index on
+`(published_at, created_at)`.
+
+> Partial and expression indexes were avoided on purpose: Prisma 7 supports them only as a
+> preview feature and would otherwise try to drop hand-written ones in later migrations.
+> Invariants Prisma cannot model are hand-written **CHECK constraints** (migration
+> `*_check_constraints`), e.g. the allowed order/payment status combinations and
+> `total = net + vat`.
+
+**email_notifications** — `id`, `order_id`, `type` (`order_confirmation`, `refund_confirmation`),
+`recipient`, `status` (`pending`/`sent`/`failed`), `attempts`, `last_error`, `sent_at`;
+UNIQUE `(order_id, type)`. Makes email state visible in the UI and API.
+
+**order_events** — append-only audit: `order_id`, `type`, `from_status`, `to_status`,
+`metadata` jsonb, `created_at`. Shown as a timeline on the order page.
+
+---
+
+## 7. API outline
+
+| Method & path | Purpose |
+|---|---|
+| `GET /products?currency=GBP` | Catalogue with price in the chosen currency and availability |
+| `POST /orders/quote` | Validate cart + email + coupon and return the full calculation. No side effects. |
+| `POST /orders` | Create order (header `Idempotency-Key`) |
+| `GET /orders?email=&status=&cursor=` | List orders, newest first, cursor pagination |
+| `GET /orders/:id` | Detail: lines, totals, statuses, attempts, refund, email state, timeline |
+| `POST /orders/:id/payments` | Simulated attempt, body `{ "outcome": "success" \| "failure" }` |
+| `POST /orders/:id/refund` | Request a full refund |
+| `GET /health` | Liveness/readiness (DB, Redis) |
+
+Errors use one shape: `{ "error": { "code": "COUPON_EXPIRED", "message": "...", "details": {...} } }`.
+
+---
+
+## 8. Code structure
+
+Business rules live in **pure functions** with no I/O, so they are unit-tested exhaustively:
+
+- `pricing.calculateOrder(items, coupon, vatRate) → lines + totals`
+- `coupons.checkEligibility(coupon, customer, items) → ok | reason`
+- `orderStateMachine.transition(state, event) → newState | InvalidTransition`
+
+Services (`OrdersService`, `PaymentsService`, `RefundsService`) orchestrate transactions and call
+those functions; workers reuse the same services. Integration tests then cover the
+database-dependent guarantees: concurrent last-unit orders, pay-vs-expire race, outbox survives
+a failed email, refund idempotency.
+
+---
+
+## 9. Product decisions (confirmed)
+
+These were raised as open questions and confirmed by the Product Manager:
+
+1. Coupons are single-use; a refund does **not** reinstate the coupon.
+2. `abandonedOrdersCount` is a counter only; it does not restrict ordering. A cap on simultaneous
+   unpaid orders is a candidate future rule against stock hoarding.
+3. A completed refund decrements `completedOrdersCount`.
+4. Customers cannot cancel an unpaid order; it expires after the payment window.
+5. An order with a 100% coupon still goes through the (simulated) payment step.
+6. A real payment that arrives after expiry would need an automatic refund. This is out of scope
+   for the simulation and noted for production.
+
+## 10. Initial data
+
+No seed data was supplied with the brief. **[A16]** A seed is generated that follows the given
+structures and deliberately covers the edge cases: products priced in only one currency,
+zero stock with and without `allowSellingWhenOutOfStock`, uncategorised products, and customers
+with GB/IE × GBP/EUR combinations holding active, expired and category-specific coupons.

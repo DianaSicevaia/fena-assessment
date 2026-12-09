@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+coverage/
+# Prisma client is generated on install (postinstall: prisma generate)
+apps/api/src/generated/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

@@ -1,0 +1,16 @@
+{
+  "name": "fena-orders",
+  "private": true,
+  "packageManager": "pnpm@12.28.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "infra:up": "docker compose up -d --wait",
+    "infra:down": "docker compose down",
+    "db:migrate": "pnpm --filter @fena/api db:migrate",
+    "db:seed": "pnpm --filter @fena/api db:seed",
+    "db:reset": "pnpm --filter @fena/api db:reset",
+    "dev:api": "pnpm --filter @fena/api dev"
+  }
+}
