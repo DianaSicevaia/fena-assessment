@@ -1,0 +1,62 @@
+# Manual API requests for the VS Code "REST Client" extension.
+# Start the API first: pnpm dev:api   (from the repo root)
+
+@base = http://localhost:3000
+
+### Health
+GET {{base}}/health
+
+### Catalogue in EUR (smart plug unavailable, sofa out of stock, bookshelf backorder)
+GET {{base}}/products?currency=EUR
+
+### Quote: preview totals, no side effects
+POST {{base}}/orders/quote
+Content-Type: application/json
+
+{
+  "email": "alice@example.com",
+  "items": [
+    { "productId": "prod-oak-desk", "quantity": 1 },
+    { "productId": "prod-headphones", "quantity": 2 }
+  ],
+  "couponCode": "FURNITURE20"
+}
+
+### Create order (repeat with the same key → 200 and the same order)
+# @name created
+POST {{base}}/orders
+Content-Type: application/json
+Idempotency-Key: demo-key-0001
+
+{
+  "email": "alice@example.com",
+  "items": [
+    { "productId": "prod-oak-desk", "quantity": 1 },
+    { "productId": "prod-headphones", "quantity": 2 }
+  ],
+  "couponCode": "FURNITURE20"
+}
+
+### Order details
+GET {{base}}/orders/{{created.response.body.id}}
+
+### List orders for a customer
+GET {{base}}/orders?email=alice@example.com&limit=10
+
+### Error: unknown customer → 404 CUSTOMER_NOT_FOUND
+POST {{base}}/orders
+Content-Type: application/json
+
+{ "email": "nobody@example.com", "items": [{ "productId": "prod-oak-desk", "quantity": 1 }] }
+
+### Error: GBP-only product for an EUR customer → 422
+POST {{base}}/orders
+Content-Type: application/json
+
+{ "email": "brian@example.com", "items": [{ "productId": "prod-smart-plug-uk", "quantity": 1 }] }
+
+### Error: expired coupon → 422 COUPON_EXPIRED
+POST {{base}}/orders/quote
+Content-Type: application/json
+
+{ "email": "alice@example.com", "items": [{ "productId": "prod-oak-desk", "quantity": 1 }], "couponCode": "SPRING15" }

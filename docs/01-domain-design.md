@@ -366,6 +366,16 @@ UNIQUE `(order_id, type)`. Makes email state visible in the UI and API.
 
 Errors use one shape: `{ "error": { "code": "COUPON_EXPIRED", "message": "...", "details": {...} } }`.
 
+| Code | HTTP |
+|---|---|
+| `VALIDATION_ERROR` | 400 |
+| `CUSTOMER_NOT_FOUND`, `PRODUCT_NOT_FOUND`, `ORDER_NOT_FOUND` | 404 |
+| `PRODUCT_NOT_AVAILABLE_IN_CURRENCY`, `COUPON_NOT_FOUND`, `COUPON_EXPIRED`, `COUPON_ALREADY_USED`, `COUPON_INVALID`, `COUPON_NOT_APPLICABLE`, `IDEMPOTENCY_KEY_REUSED` | 422 |
+| `INSUFFICIENT_STOCK`, `INVALID_STATE` | 409 |
+
+`POST /orders` returns 201 for a new order and 200 when an `Idempotency-Key` replay returns the
+existing one. A key reused by a different customer is rejected.
+
 ---
 
 ## 8. Code structure
@@ -380,6 +390,13 @@ Services (`OrdersService`, `PaymentsService`, `RefundsService`) orchestrate tran
 those functions; workers reuse the same services. Integration tests then cover the
 database-dependent guarantees: concurrent last-unit orders, pay-vs-expire race, outbox survives
 a failed email, refund idempotency.
+
+**Test setup.** Integration tests boot the real Nest app against a dedicated `fena_orders_test`
+database on the docker-compose Postgres (created and migrated by Vitest's global setup; every
+test truncates and re-seeds). This was chosen over Testcontainers for speed and fewer moving parts
+on a local Windows/Docker Desktop setup; in CI the same tests run against a service container.
+The race tests were validated by mutation: removing the stock guard from the SQL makes the
+"last unit" test fail (5 of 5 orders succeeded).
 
 ---
 

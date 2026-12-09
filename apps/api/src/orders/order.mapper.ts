@@ -1,0 +1,118 @@
+import type { Order, OrderEvent, OrderItem } from '../generated/prisma/client';
+import { availableActions, type OrderAction } from './domain/order-state-machine';
+
+export type OrderWithRelations = Order & { items: OrderItem[]; events: OrderEvent[] };
+
+export interface OrderLineDto {
+  productId: string;
+  productName: string;
+  category: string | null;
+  unitPriceMinor: number;
+  quantity: number;
+  subtotalMinor: number;
+  discountMinor: number;
+  netMinor: number;
+  vatMinor: number;
+  totalMinor: number;
+}
+
+export interface OrderTotalsDto {
+  subtotalMinor: number;
+  discountMinor: number;
+  netMinor: number;
+  vatMinor: number;
+  totalMinor: number;
+}
+
+export interface OrderSummaryDto {
+  id: string;
+  orderNumber: number;
+  orderStatus: Order['orderStatus'];
+  paymentStatus: Order['paymentStatus'];
+  currency: Order['currency'];
+  customerEmail: string;
+  totalMinor: number;
+  itemCount: number;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface OrderDetailDto extends Omit<OrderSummaryDto, 'customerEmail' | 'totalMinor' | 'itemCount'> {
+  deliveryCountry: Order['deliveryCountry'];
+  customer: { name: string; email: string };
+  vatRateBp: number;
+  coupon: { code: string; percentageBp: number; category: string | null } | null;
+  items: OrderLineDto[];
+  totals: OrderTotalsDto;
+  paidAt: string | null;
+  expiredAt: string | null;
+  refundedAt: string | null;
+  availableActions: OrderAction[];
+  events: { type: string; fromStatus: string | null; toStatus: string | null; createdAt: string; metadata: unknown }[];
+}
+
+const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
+
+export function toOrderSummary(order: Order & { _count: { items: number } }): OrderSummaryDto {
+  return {
+    id: order.id,
+    orderNumber: order.orderNumber,
+    orderStatus: order.orderStatus,
+    paymentStatus: order.paymentStatus,
+    currency: order.currency,
+    customerEmail: order.customerEmail,
+    totalMinor: order.totalMinor,
+    itemCount: order._count.items,
+    createdAt: order.createdAt.toISOString(),
+    expiresAt: order.expiresAt.toISOString(),
+  };
+}
+
+export function toOrderDetail(order: OrderWithRelations, now: Date = new Date()): OrderDetailDto {
+  return {
+    id: order.id,
+    orderNumber: order.orderNumber,
+    orderStatus: order.orderStatus,
+    paymentStatus: order.paymentStatus,
+    currency: order.currency,
+    deliveryCountry: order.deliveryCountry,
+    customer: { name: order.customerName, email: order.customerEmail },
+    vatRateBp: order.vatRateBp,
+    coupon:
+      order.couponCode && order.couponPercentageBp !== null
+        ? { code: order.couponCode, percentageBp: order.couponPercentageBp, category: order.couponCategory }
+        : null,
+    items: order.items.map((i) => ({
+      productId: i.productId,
+      productName: i.productName,
+      category: i.productCategory,
+      unitPriceMinor: i.unitPriceMinor,
+      quantity: i.quantity,
+      subtotalMinor: i.lineSubtotalMinor,
+      discountMinor: i.lineDiscountMinor,
+      netMinor: i.lineNetMinor,
+      vatMinor: i.lineVatMinor,
+      totalMinor: i.lineTotalMinor,
+    })),
+    totals: {
+      subtotalMinor: order.subtotalMinor,
+      discountMinor: order.discountMinor,
+      netMinor: order.netMinor,
+      vatMinor: order.vatMinor,
+      totalMinor: order.totalMinor,
+    },
+    createdAt: order.createdAt.toISOString(),
+    expiresAt: order.expiresAt.toISOString(),
+    paidAt: iso(order.paidAt),
+    expiredAt: iso(order.expiredAt),
+    refundedAt: iso(order.refundedAt),
+    availableActions: availableActions(order, order.expiresAt, now),
+    events: order.events.map((e) => ({
+      type: e.type,
+      fromStatus: e.fromStatus,
+      toStatus: e.toStatus,
+      createdAt: e.createdAt.toISOString(),
+      metadata: e.metadata,
+    })),
+  };
+}
