@@ -13,6 +13,11 @@
     "db:reset": "pnpm --filter @fena/api db:reset",
     "dev:api": "pnpm --filter @fena/api dev",
     "dev:worker": "pnpm --filter @fena/api dev:worker",
-    "test": "pnpm --filter @fena/api test"
+    "dev:web": "pnpm --filter @fena/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "test:api": "pnpm --filter @fena/api test",
+    "test:web": "pnpm --filter @fena/web test"
   }
 }

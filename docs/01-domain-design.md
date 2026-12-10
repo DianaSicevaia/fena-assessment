@@ -365,6 +365,7 @@ UNIQUE `(order_id, type)`. Makes email state visible in the UI and API.
 
 | Method & path | Purpose |
 |---|---|
+| `GET /customers/lookup?email=` | Storefront profile: currency, delivery country, VAT rate, own coupons with availability (no auth in scope; would be `GET /me` behind a session) |
 | `GET /products?currency=GBP` | Catalogue with price in the chosen currency and availability |
 | `POST /orders/quote` | Validate cart + email + coupon and return the full calculation. No side effects. |
 | `POST /orders` | Create order (header `Idempotency-Key`) |
