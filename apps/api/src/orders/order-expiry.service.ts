@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { Db } from '../common/db';
 import { PrismaService } from '../prisma/prisma.service';
 import { sourcePaymentStatuses, targetState } from './domain/order-state-machine';
+import { releaseStock } from './stock';
 
 interface ExpiredRow {
   id: string;
@@ -62,21 +63,7 @@ export class OrderExpiryService {
     if (rows.length === 0) return 0;
     const ids = rows.map((r) => r.id);
 
-    // Release stock. Lock the products in id order first, the same order order creation
-    // uses, so the two can never deadlock.
-    await tx.$queryRaw`
-      SELECT id FROM products
-       WHERE id IN (SELECT product_id FROM order_items WHERE order_id = ANY(CAST(${ids} AS uuid[])))
-       ORDER BY id
-         FOR UPDATE`;
-    await tx.$executeRaw`
-      UPDATE products p
-         SET in_stock = p.in_stock + r.qty, updated_at = now()
-        FROM (SELECT product_id, SUM(quantity)::int AS qty
-                FROM order_items
-               WHERE order_id = ANY(CAST(${ids} AS uuid[]))
-               GROUP BY product_id) r
-       WHERE p.id = r.product_id`;
+    await releaseStock(tx, ids);
 
     // Release coupons held by these orders so the customer can use them again.
     await tx.discountCoupon.updateMany({ where: { reservedByOrderId: { in: ids } }, data: { reservedByOrderId: null } });

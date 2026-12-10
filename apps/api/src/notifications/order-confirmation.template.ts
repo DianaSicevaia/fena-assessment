@@ -15,7 +15,7 @@ export function formatPercentBp(bp: number): string {
   return `${Number.isInteger(percent) ? percent : percent.toFixed(2).replace(/0$/, '')}%`;
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }
 

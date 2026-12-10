@@ -7,9 +7,10 @@ import { HealthController } from './health/health.controller';
 import { OrdersModule } from './orders/orders.module';
 import { PaymentsModule } from './payments/payments.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { RefundsModule } from './refunds/refunds.module';
 
 @Module({
-  imports: [ConfigModule.forRoot({ isGlobal: true }), PrismaModule, OrdersModule, PaymentsModule],
+  imports: [ConfigModule.forRoot({ isGlobal: true }), PrismaModule, OrdersModule, PaymentsModule, RefundsModule],
   controllers: [HealthController, CatalogController],
   providers: [{ provide: APP_FILTER, useClass: HttpExceptionFilter }],
 })

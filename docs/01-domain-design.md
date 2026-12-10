@@ -210,9 +210,12 @@ before writing:
   is rejected with `409 ORDER_EXPIRED` even if the sweeper has not run yet: correctness does
   not depend on the job's timing. A row locked by an in-flight payment is skipped by the sweeper
   and picked up on the next tick if the payment did not commit.
-- **Double click on "Pay" / "Refund":** the second request waits for the lock, then sees the new
-  status → `409 INVALID_STATE`. `POST` endpoints also accept an `Idempotency-Key` header so a
-  client retry returns the original result instead of an error.
+- **Double click on "Pay":** the second request waits for the lock, then sees the new
+  status → `409 INVALID_STATE`. `POST /orders` and payments also accept an `Idempotency-Key`
+  header so a client retry returns the original result instead of an error.
+- **Double click on "Refund":** the second request waits for the lock, sees `refund_pending`
+  and returns `200` with the current state; only the first one writes the `RefundRequested`
+  event (tested with 10 concurrent requests).
 - **A successful charge that loses the race** (window closed between the provider call and the
   transaction) is rejected. In production this must trigger an automatic refund (see §9.6).
 - **One refund per order:** `refunds.order_id` is UNIQUE. A refund that finally failed is
@@ -227,7 +230,7 @@ before writing:
 | **Expiry sweeper** | Repeatable job every 15 s (BullMQ job scheduler → runs once per tick across all worker instances) | Selects `payment_status IN ('pending','failed') AND expires_at <= now()` in batches with `FOR UPDATE SKIP LOCKED`, applies the *expire* transition. Idempotent; after a restart/outage it simply catches up. |
 | **Outbox relay** | Polls `outbox_events` every 1 s | Claims a batch with `FOR UPDATE SKIP LOCKED`, publishes to the queue (`jobId = event.id` → re-publishing is a no-op), marks them published in the same transaction. Broker down → batch rolls back, relay backs off (max 30 s), nothing is lost. |
 | **Email worker** | `notifications` queue | The `email_notifications` row is created as `pending` in the payment transaction, so the UI shows it immediately. The worker renders from the order snapshot and sends via SMTP. Retries with exponential backoff: 8 attempts from 5 s (≈10 min in total). Every attempt updates `attempts`/`last_error`; after the last one the row is `failed` (dead letter) and the job is kept in Redis for 30 days for replay. |
-| **Refund worker** | `refunds` queue | Calls the simulated refund provider, applies *refund succeeds / fails* transition, with retries. |
+| **Refund worker** | `refunds` queue | Calls the (simulated) refund provider outside any transaction, with an idempotency key per refund request, then applies *refund succeeds* under the order row lock: release stock, `completed -= 1`, outbox `OrderRefunded` → `refund_confirmation` email. Retries: 5 attempts from 2 s (≈30 s). After the last one the refund is `failed`, the order is `paid` again and the customer may request it again (same row reset, new provider key). A duplicate or concurrent job finds the order no longer `refund_pending` and does nothing. |
 
 Why a periodic sweeper rather than one delayed job per order: it needs no per-order state in
 Redis, survives Redis data loss and restarts without special handling, and the business rule
@@ -241,7 +244,9 @@ Delivery is **at-least-once**; `email_notifications (order_id, type)` is unique 
 sending to suppress duplicates in the normal case.
 
 Simulated providers are controlled by env vars (`EMAIL_FAILURE_RATE`, `REFUND_FAILURE_RATE`) so
-retries can be demonstrated locally.
+retries can be demonstrated locally. The simulated refund provider treats every error as
+retryable; a real adapter would distinguish permanent declines (fail at once) from timeouts and
+5xx (retry), and would usually learn the final result from a webhook.
 
 ---
 
@@ -366,7 +371,7 @@ UNIQUE `(order_id, type)`. Makes email state visible in the UI and API.
 | `GET /orders?email=&status=&cursor=` | List orders, newest first, cursor pagination |
 | `GET /orders/:id` | Detail: lines, totals, statuses, attempts, refund, email state, timeline |
 | `POST /orders/:id/payments` | Simulated attempt, body `{ "outcome": "success" \| "failure" }` |
-| `POST /orders/:id/refund` | Request a full refund |
+| `POST /orders/:id/refund` | Request a full refund; `202` + `refund_pending`, processed by the worker |
 | `GET /health` | Liveness/readiness (DB, Redis) |
 
 Errors use one shape: `{ "error": { "code": "COUPON_EXPIRED", "message": "...", "details": {...} } }`.
@@ -383,6 +388,11 @@ A declined payment is a business result, not an HTTP error: `POST /orders/:id/pa
 
 `POST /orders` returns 201 for a new order and 200 when an `Idempotency-Key` replay returns the
 existing one. A key reused by a different customer is rejected.
+
+`POST /orders/:id/refund` takes no body and no `Idempotency-Key`: an order has at most one full
+refund, so the request is idempotent by nature. It returns `202 Accepted` when it starts a refund,
+`200` with the current state when a refund is already pending or completed, and
+`409 INVALID_STATE` for an order that is not paid (pending, failed payment, expired).
 
 ---
 

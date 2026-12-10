@@ -59,6 +59,15 @@ Content-Type: application/json
 
 { "outcome": "success" }
 
+### Request a full refund → 202, refund_pending (the worker calls the provider; watch the order)
+POST {{base}}/orders/{{created.response.body.id}}/refund
+
+### Requesting the refund again → 200 with the current state (no second refund)
+POST {{base}}/orders/{{created.response.body.id}}/refund
+
+### Order after the refund: refunded / refunded, refund.status, refund_confirmation email
+GET {{base}}/orders/{{created.response.body.id}}
+
 ### List orders for a customer
 GET {{base}}/orders?email=alice@example.com&limit=10
 

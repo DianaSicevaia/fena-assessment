@@ -5,6 +5,7 @@ import type {
   OrderItem,
   PaymentAttempt,
   Prisma,
+  Refund,
 } from '../generated/prisma/client';
 import { availableActions, type OrderAction } from './domain/order-state-machine';
 
@@ -13,6 +14,7 @@ export const ORDER_DETAIL_INCLUDE = {
   events: { orderBy: { createdAt: 'asc' } },
   paymentAttempts: { orderBy: { createdAt: 'desc' } },
   emailNotifications: { orderBy: { createdAt: 'asc' } },
+  refund: true,
 } satisfies Prisma.OrderInclude;
 
 export type OrderWithRelations = Order & {
@@ -20,6 +22,7 @@ export type OrderWithRelations = Order & {
   events: OrderEvent[];
   paymentAttempts: PaymentAttempt[];
   emailNotifications: EmailNotification[];
+  refund: Refund | null;
 };
 
 export interface OrderLineDto {
@@ -75,6 +78,15 @@ export interface OrderDetailDto extends Omit<OrderSummaryDto, 'customerEmail' | 
     providerReference: string | null;
     createdAt: string;
   }[];
+  refund: {
+    status: Refund['status'];
+    amountMinor: number;
+    attempts: number;
+    lastError: string | null;
+    providerReference: string | null;
+    requestedAt: string;
+    completedAt: string | null;
+  } | null;
   notifications: {
     type: EmailNotification['type'];
     recipient: string;
@@ -150,6 +162,17 @@ export function toOrderDetail(order: OrderWithRelations, now: Date = new Date())
       providerReference: a.providerReference,
       createdAt: a.createdAt.toISOString(),
     })),
+    refund: order.refund
+      ? {
+          status: order.refund.status,
+          amountMinor: order.refund.amountMinor,
+          attempts: order.refund.attempts,
+          lastError: order.refund.lastError,
+          providerReference: order.refund.providerReference,
+          requestedAt: order.refund.requestedAt.toISOString(),
+          completedAt: iso(order.refund.completedAt),
+        }
+      : null,
     notifications: order.emailNotifications.map((n) => ({
       type: n.type,
       recipient: n.recipient,

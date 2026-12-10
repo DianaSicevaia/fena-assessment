@@ -2,17 +2,11 @@ import { Injectable } from '@nestjs/common';
 import { dbNow, isUniqueViolation, UUID_RE, type Db } from '../common/db';
 import { DomainError } from '../common/errors';
 import { canTransition, transition, type OrderEvent } from '../orders/domain/order-state-machine';
-import type { OrderStatus, PaymentStatus } from '../orders/domain/types';
+import { lockOrder, type LockedOrder } from '../orders/order-lock';
 import type { OrderDetailDto } from '../orders/order.mapper';
 import { OrdersService } from '../orders/orders.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PaymentGateway, type SimulatedOutcome } from './payment-gateway';
-
-interface LockedOrder {
-  orderStatus: OrderStatus;
-  paymentStatus: PaymentStatus;
-  expiresAt: Date;
-}
 
 @Injectable()
 export class PaymentsService {
@@ -133,16 +127,9 @@ export class PaymentsService {
   }
 }
 
-async function lockOrder(tx: Db, orderId: string): Promise<LockedOrder> {
-  const rows = await tx.$queryRaw<LockedOrder[]>`
-    SELECT order_status::text AS "orderStatus", payment_status::text AS "paymentStatus", expires_at AS "expiresAt"
-      FROM orders WHERE id = ${orderId}::uuid
-       FOR UPDATE`;
-  if (!rows[0]) throw new DomainError('ORDER_NOT_FOUND', 'Order not found');
-  return rows[0];
-}
+type PayableCheck = Pick<LockedOrder, 'orderStatus' | 'paymentStatus' | 'expiresAt'>;
 
-function assertPayable(order: LockedOrder, now: Date): void {
+function assertPayable(order: PayableCheck, now: Date): void {
   if (!canTransition(order, 'PAYMENT_SUCCEEDED')) {
     throw new DomainError('INVALID_STATE', `Order cannot be paid when payment status is ${order.paymentStatus}`, {
       paymentStatus: order.paymentStatus,

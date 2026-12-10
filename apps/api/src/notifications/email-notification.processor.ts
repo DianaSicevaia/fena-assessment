@@ -1,26 +1,23 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { errorMessage, isFinalAttempt, type AttemptInfo } from '../common/jobs';
 import type { NotificationType } from '../generated/prisma/client';
+import type { OrderDetailDto } from '../orders/order.mapper';
 import { OrdersService } from '../orders/orders.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { Mailer } from './mailer';
 import { renderOrderConfirmation, type RenderedEmail } from './order-confirmation.template';
-import type { OrderDetailDto } from '../orders/order.mapper';
+import { renderRefundConfirmation } from './refund-confirmation.template';
 
 export interface EmailJobData {
   orderId: string;
   type: NotificationType;
 }
 
-export interface AttemptInfo {
-  /** 1-based number of this attempt. */
-  attempt: number;
-  maxAttempts: number;
-}
-
 export type EmailJobResult = { status: 'sent' } | { status: 'skipped'; reason: string };
 
-const RENDERERS: Partial<Record<NotificationType, (order: OrderDetailDto) => RenderedEmail>> = {
+const RENDERERS: Record<NotificationType, (order: OrderDetailDto) => RenderedEmail> = {
   order_confirmation: renderOrderConfirmation,
+  refund_confirmation: renderRefundConfirmation,
 };
 
 /**
@@ -47,18 +44,14 @@ export class EmailNotificationProcessor {
     if (!notification) return { status: 'skipped', reason: 'notification record not found' };
     if (notification.status === 'sent') return { status: 'skipped', reason: 'already sent' };
 
-    const render = RENDERERS[job.type];
-    if (!render) return { status: 'skipped', reason: `no template for ${job.type}` };
-
     try {
-      const email = render(await this.orders.getById(job.orderId));
+      const email = RENDERERS[job.type](await this.orders.getById(job.orderId));
       await this.mailer.send({ to: notification.recipient, ...email });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const final = info.attempt >= info.maxAttempts;
+      const final = isFinalAttempt(info);
       await this.prisma.emailNotification.update({
         where,
-        data: { attempts: { increment: 1 }, lastError: message.slice(0, 500), status: final ? 'failed' : 'pending' },
+        data: { attempts: { increment: 1 }, lastError: errorMessage(err), status: final ? 'failed' : 'pending' },
       });
       this.logger.warn(
         `${job.type} for order ${job.orderId} failed (attempt ${info.attempt}/${info.maxAttempts})` +

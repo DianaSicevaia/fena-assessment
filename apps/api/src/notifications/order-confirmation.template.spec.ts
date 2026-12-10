@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { OrderDetailDto } from '../orders/order.mapper';
 import { formatMoney, formatPercentBp, renderOrderConfirmation } from './order-confirmation.template';
+import { renderRefundConfirmation } from './refund-confirmation.template';
 
 const order: OrderDetailDto = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -34,6 +35,7 @@ const order: OrderDetailDto = {
   refundedAt: null,
   availableActions: ['refund'],
   paymentAttempts: [],
+  refund: null,
   notifications: [],
   events: [],
 };
@@ -87,5 +89,40 @@ describe('renderOrderConfirmation', () => {
       totals: { subtotalMinor: 34900, discountMinor: 0, netMinor: 34900, vatMinor: 6980, totalMinor: 41880 },
     });
     expect(plain.text).not.toContain('Discount');
+  });
+});
+
+describe('renderRefundConfirmation', () => {
+  const refunded: OrderDetailDto = {
+    ...order,
+    orderStatus: 'refunded',
+    paymentStatus: 'refunded',
+    availableActions: [],
+    refund: {
+      status: 'succeeded',
+      amountMinor: 33504,
+      attempts: 1,
+      lastError: null,
+      providerReference: 'sim_ref_1',
+      requestedAt: '2026-12-10T11:00:00.000Z',
+      completedAt: '2026-12-10T11:00:02.000Z',
+    },
+  };
+  const email = renderRefundConfirmation(refunded);
+
+  it('names the order in the subject', () => {
+    expect(email.subject).toBe('Refund for order #42 completed');
+  });
+
+  it('states the full amount paid and the refunded items', () => {
+    for (const body of [email.text, email.html]) {
+      expect(body).toContain('£335.04');
+      expect(body).toContain('1 × Oak Writing Desk');
+    }
+  });
+
+  it('escapes user-controlled values in HTML', () => {
+    expect(email.html).toContain('Alice &lt;script&gt;');
+    expect(email.html).not.toContain('<script>');
   });
 });
