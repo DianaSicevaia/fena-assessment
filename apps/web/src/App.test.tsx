@@ -3,8 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { App } from './App';
 import type { CatalogProduct, CustomerProfile, OrderInput } from './api/types';
-import { mergeCarts } from './state/session';
-import { mockApi, renderRoute, type RecordedRequest } from './test/utils';
+import { mergeCarts, withItems } from './state/session';
+import { mockApi, orderFixture, renderRoute, type RecordedRequest } from './test/utils';
 
 const alice: CustomerProfile = {
   name: 'Alice Morgan',
@@ -29,13 +29,23 @@ const desk = (currency: 'GBP' | 'EUR'): CatalogProduct => ({
   available: true,
 });
 
-function setup() {
+const expiredOrder = orderFixture({
+  orderStatus: 'cancelled',
+  paymentStatus: 'expired',
+  availableActions: [],
+  expiredAt: new Date().toISOString(),
+  coupon: { code: 'FURNITURE20', percentageBp: 2000, category: 'furniture' },
+  items: [{ ...orderFixture().items[0]!, quantity: 2 }],
+});
+
+function setup({ url = '/', email }: { url?: string; email?: string } = {}) {
   const requests = mockApi((req: RecordedRequest) => {
     if (req.path === '/customers/lookup?email=alice%40example.com') return { body: alice };
     if (req.path.startsWith('/customers/lookup')) {
       return { status: 404, body: { error: { code: 'CUSTOMER_NOT_FOUND', message: 'not found' } } };
     }
     if (req.path === '/products?currency=GBP') return { body: { data: [desk('GBP')] } };
+    if (req.path === `/orders/${expiredOrder.id}`) return { body: expiredOrder };
     if (req.path === '/products?currency=EUR') return { body: { data: [desk('EUR')] } };
     if (req.path === '/orders/quote') {
       const qty = (req.body as OrderInput).items[0]!.quantity;
@@ -53,7 +63,7 @@ function setup() {
     }
     return undefined;
   });
-  renderRoute(<App />, { path: '/*', url: '/' });
+  renderRoute(<App />, { path: '/*', url, email });
   return requests;
 }
 
@@ -108,6 +118,56 @@ describe('guest browsing', () => {
     await userEvent.click(await screen.findByRole('link', { name: 'My orders' }));
     expect(screen.getByRole('heading', { name: 'Your orders' })).toBeInTheDocument();
     expect(screen.getByText('Enter the email you ordered with to see your orders.')).toBeInTheDocument();
+  });
+});
+
+describe('order again after expiry', () => {
+  it('refills the cart with the same items and coupon and opens the shop', async () => {
+    localStorage.setItem('fena.cart.alice@example.com', JSON.stringify([{ productId: 'prod-oak-desk', quantity: 1 }]));
+    const requests = setup({ url: `/orders/${expiredOrder.id}`, email: 'alice@example.com' });
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Order these items again' }));
+
+    expect(await screen.findByRole('heading', { name: 'Products' })).toBeInTheDocument();
+    expect(cart().getByLabelText('Quantity')).toHaveTextContent('2'); // set to the order's quantity, not added
+    expect(cart().getByLabelText('Coupon code')).toHaveValue('FURNITURE20');
+    await waitFor(() => {
+      const quote = requests.filter((r) => r.path === '/orders/quote').at(-1);
+      expect(quote?.body).toEqual({ email: 'alice@example.com', items: [{ productId: 'prod-oak-desk', quantity: 2 }], couponCode: 'FURNITURE20' });
+    });
+    expect(requests.some((r) => r.method === 'POST' && r.path === '/orders')).toBe(false); // the customer still decides
+  });
+
+  it("is not offered on someone else's order", async () => {
+    expiredOrder.customer = { name: 'Other', email: 'other@example.com' };
+    try {
+      setup({ url: `/orders/${expiredOrder.id}`, email: 'alice@example.com' });
+      expect(await screen.findByText(/Not paid within 10 minutes/)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Order these items again' })).not.toBeInTheDocument();
+    } finally {
+      expiredOrder.customer = { name: 'Alice Morgan', email: 'alice@example.com' };
+    }
+  });
+});
+
+describe('withItems', () => {
+  it('sets the given lines to their quantities and keeps the rest of the cart', () => {
+    expect(
+      withItems(
+        [
+          { productId: 'a', quantity: 5 },
+          { productId: 'c', quantity: 1 },
+        ],
+        [
+          { productId: 'a', quantity: 2 },
+          { productId: 'b', quantity: 1 },
+        ],
+      ),
+    ).toEqual([
+      { productId: 'a', quantity: 2 },
+      { productId: 'c', quantity: 1 },
+      { productId: 'b', quantity: 1 },
+    ]);
   });
 });
 

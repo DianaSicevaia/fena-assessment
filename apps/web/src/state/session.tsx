@@ -18,6 +18,8 @@ interface Session {
   profile: UseQueryResult<CustomerProfile>;
   cart: CartItem[];
   setQuantity: (productId: string, quantity: number) => void;
+  /** Sets these lines to these quantities, keeping the rest of the cart. */
+  restoreItems: (items: CartItem[]) => void;
   clearCart: () => void;
 }
 
@@ -48,6 +50,21 @@ export function mergeCarts(own: CartItem[], guest: CartItem[]): CartItem[] {
     else merged.push({ ...g });
   }
   return merged;
+}
+
+/**
+ * Puts these lines in the cart with exactly these quantities (e.g. the items of an expired
+ * order), keeping whatever else is already there. Not additive: pressing the button twice
+ * must not double the quantities.
+ */
+export function withItems(current: CartItem[], items: CartItem[]): CartItem[] {
+  const next = current.map((i) => ({ ...i }));
+  for (const item of items) {
+    const existing = next.find((i) => i.productId === item.productId);
+    if (existing) existing.quantity = item.quantity;
+    else next.push({ ...item });
+  }
+  return next;
 }
 
 export function SessionProvider({ children }: { children: ReactNode }) {
@@ -109,9 +126,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const clearCart = useCallback(() => setCart([]), []);
 
+  const restoreItems = useCallback((items: CartItem[]) => setCart((current) => withItems(current, items)), []);
+
   const value = useMemo(
-    () => ({ email, signIn, signOut, profile, cart, setQuantity, clearCart }),
-    [email, signIn, signOut, profile, cart, setQuantity, clearCart],
+    () => ({ email, signIn, signOut, profile, cart, setQuantity, restoreItems, clearCart }),
+    [email, signIn, signOut, profile, cart, setQuantity, restoreItems, clearCart],
   );
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

@@ -192,6 +192,7 @@ label { font-weight: 600; font-size: 0.9rem; display: block; margin-bottom: 6px;
 .order-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }
 .order-header p { margin: 0; }
 .order-page > .card, .order-page > .alert { margin-bottom: 16px; }
+.expired-panel { flex-wrap: wrap; border-left: 4px solid var(--rose); }
 .order-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 .payment { border-left: 5px solid var(--copper); }
 .refund { border-left: 5px solid var(--rose); }

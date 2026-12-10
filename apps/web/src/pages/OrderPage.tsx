@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { api, ApiError, serverNow } from '../api/client';
 import type { OrderDetail } from '../api/types';
 import { Badge, ErrorMessage, Loading, StatusBadges, useServerNow } from '../components/ui';
 import { newIdempotencyKey } from '../lib/errors';
 import { EVENT_LABEL, formatCountdown, formatDateTime, formatMoney, formatPercentBp } from '../lib/format';
+import { useSession } from '../state/session';
 
 /**
  * How often to re-read the order. Background work (expiry sweeper, refund worker, email
@@ -129,20 +130,50 @@ function useOrderMutation<T>(order: OrderDetail, fn: (arg: T) => Promise<OrderDe
   });
 }
 
+/** Where "Order again" hands over the coupon of the expired order (read by the cart). */
+export interface ReorderState {
+  couponCode: string | null;
+}
+
+/**
+ * An expired order cannot be revived (its stock and coupon were released and prices may have
+ * changed), so "Order again" refills the cart with the same items and coupon and opens the
+ * shop: the customer sees today's totals from the server before placing a new order.
+ */
+function ExpiredPanel({ order }: { order: OrderDetail }) {
+  const { email, restoreItems } = useSession();
+  const navigate = useNavigate();
+  // The cart and the coupons belong to the signed-in customer.
+  const ownOrder = email === order.customer.email;
+
+  const orderAgain = () => {
+    restoreItems(order.items.map((i) => ({ productId: i.productId, quantity: i.quantity })));
+    const state: ReorderState = { couponCode: order.coupon?.code ?? null };
+    void navigate('/', { state });
+  };
+
+  return (
+    <div className="alert alert-neutral expired-panel">
+      <span>
+        Not paid within 10 minutes — the order was cancelled{order.expiredAt ? ` at ${formatDateTime(order.expiredAt)}` : ''}. Stock and
+        coupon were released.
+      </span>
+      {ownOrder && (
+        <button type="button" className="btn btn-primary" onClick={orderAgain}>
+          Order these items again
+        </button>
+      )}
+    </div>
+  );
+}
+
 function PaymentPanel({ order }: { order: OrderDetail }) {
   const awaiting = order.paymentStatus === 'pending' || order.paymentStatus === 'failed';
   const now = useServerNow(awaiting);
   const remaining = Date.parse(order.expiresAt) - now;
   const pay = useOrderMutation(order, (outcome: 'success' | 'failure') => api.pay(order.id, outcome, newIdempotencyKey()));
 
-  if (order.paymentStatus === 'expired') {
-    return (
-      <div className="alert alert-neutral">
-        Not paid within 10 minutes — the order was cancelled{order.expiredAt ? ` at ${formatDateTime(order.expiredAt)}` : ''}. Stock and
-        coupon were released.
-      </div>
-    );
-  }
+  if (order.paymentStatus === 'expired') return <ExpiredPanel order={order} />;
   if (!awaiting) return null;
 
   const canPay = order.availableActions.includes('pay') && remaining > 0;

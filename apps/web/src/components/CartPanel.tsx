@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
+import type { ReorderState } from '../pages/OrderPage';
 import { api, ApiError } from '../api/client';
 import type { CartItem, CatalogProduct, CustomerProfile, Quote } from '../api/types';
 import { errorMessage, isCouponError, newIdempotencyKey } from '../lib/errors';
@@ -24,8 +25,11 @@ export function CartPanel({ profile, products }: { profile: CustomerProfile; pro
   // Memoised so that the debounced quote input only changes when the cart really changes.
   const orderable = useMemo(() => cart.filter((i) => byId.get(i.productId)?.available), [cart, byId]);
 
-  const [couponInput, setCouponInput] = useState('');
-  const [appliedCoupon, setAppliedCoupon] = useState<string | null>(null);
+  // "Order these items again" on an expired order brings its coupon along (released on expiry,
+  // so normally usable again; if not, the quote rejects it and it is reported like a typed one).
+  const reorderCoupon = (useLocation().state as Partial<ReorderState> | null)?.couponCode ?? null;
+  const [couponInput, setCouponInput] = useState(reorderCoupon ?? '');
+  const [appliedCoupon, setAppliedCoupon] = useState<string | null>(reorderCoupon);
   const [couponError, setCouponError] = useState<string | null>(null);
 
   const current = useMemo(() => ({ email: email!, items: orderable, couponCode: appliedCoupon }), [email, orderable, appliedCoupon]);
