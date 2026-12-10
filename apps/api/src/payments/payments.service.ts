@@ -91,7 +91,7 @@ export class PaymentsService {
           },
         });
 
-        if (result.ok) await this.onPaid(tx, orderId, order.customerId, now);
+        if (result.ok) await this.onPaid(tx, orderId, order.customerId, order.customerEmail, now);
       });
     } catch (err) {
       if (idempotencyKey && isUniqueViolation(err)) {
@@ -105,7 +105,7 @@ export class PaymentsService {
   }
 
   /** Side effects of a successful payment, in the same transaction as the status change. */
-  private async onPaid(tx: Db, orderId: string, customerId: string, now: Date): Promise<void> {
+  private async onPaid(tx: Db, orderId: string, customerId: string, customerEmail: string, now: Date): Promise<void> {
     // Reserved coupon becomes redeemed (single-use, never released after this point).
     await tx.discountCoupon.updateMany({
       where: { reservedByOrderId: orderId },
@@ -116,6 +116,10 @@ export class PaymentsService {
     // and never delays or endangers the payment itself.
     await tx.outboxEvent.create({
       data: { type: 'OrderPaid', aggregateId: orderId, payload: { orderId }, createdAt: now },
+    });
+    // Visible delivery state for the UI and support; the worker updates it.
+    await tx.emailNotification.create({
+      data: { orderId, type: 'order_confirmation', recipient: customerEmail, status: 'pending', createdAt: now },
     });
   }
 

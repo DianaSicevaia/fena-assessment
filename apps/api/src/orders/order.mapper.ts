@@ -1,16 +1,25 @@
-import type { Order, OrderEvent, OrderItem, PaymentAttempt, Prisma } from '../generated/prisma/client';
+import type {
+  EmailNotification,
+  Order,
+  OrderEvent,
+  OrderItem,
+  PaymentAttempt,
+  Prisma,
+} from '../generated/prisma/client';
 import { availableActions, type OrderAction } from './domain/order-state-machine';
 
 export const ORDER_DETAIL_INCLUDE = {
   items: { orderBy: { productName: 'asc' } },
   events: { orderBy: { createdAt: 'asc' } },
   paymentAttempts: { orderBy: { createdAt: 'desc' } },
+  emailNotifications: { orderBy: { createdAt: 'asc' } },
 } satisfies Prisma.OrderInclude;
 
 export type OrderWithRelations = Order & {
   items: OrderItem[];
   events: OrderEvent[];
   paymentAttempts: PaymentAttempt[];
+  emailNotifications: EmailNotification[];
 };
 
 export interface OrderLineDto {
@@ -66,7 +75,15 @@ export interface OrderDetailDto extends Omit<OrderSummaryDto, 'customerEmail' | 
     providerReference: string | null;
     createdAt: string;
   }[];
-  events:{ type: string; fromStatus: string | null; toStatus: string | null; createdAt: string; metadata: unknown }[];
+  notifications: {
+    type: EmailNotification['type'];
+    recipient: string;
+    status: EmailNotification['status'];
+    attempts: number;
+    lastError: string | null;
+    sentAt: string | null;
+  }[];
+  events: { type: string; fromStatus: string | null; toStatus: string | null; createdAt: string; metadata: unknown }[];
 }
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
@@ -132,6 +149,14 @@ export function toOrderDetail(order: OrderWithRelations, now: Date = new Date())
       amountMinor: a.amountMinor,
       providerReference: a.providerReference,
       createdAt: a.createdAt.toISOString(),
+    })),
+    notifications: order.emailNotifications.map((n) => ({
+      type: n.type,
+      recipient: n.recipient,
+      status: n.status,
+      attempts: n.attempts,
+      lastError: n.lastError,
+      sentAt: iso(n.sentAt),
     })),
     events: order.events.map((e) => ({
       type: e.type,

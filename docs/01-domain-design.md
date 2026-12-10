@@ -225,8 +225,8 @@ before writing:
 | Process | Trigger | Guarantee |
 |---|---|---|
 | **Expiry sweeper** | Repeatable job every 15 s (BullMQ job scheduler → runs once per tick across all worker instances) | Selects `payment_status IN ('pending','failed') AND expires_at <= now()` in batches with `FOR UPDATE SKIP LOCKED`, applies the *expire* transition. Idempotent; after a restart/outage it simply catches up. |
-| **Outbox relay** | Polls `outbox_events` every 1 s | Publishes unpublished events to the queue (`jobId = event.id` → no duplicates), marks them published. |
-| **Email worker** | `email` queue | Renders and sends via SMTP. Retries with exponential backoff (e.g. 8 attempts, ~1 h total); after the last attempt the notification is marked `failed` (dead letter) and can be re-queued. |
+| **Outbox relay** | Polls `outbox_events` every 1 s | Claims a batch with `FOR UPDATE SKIP LOCKED`, publishes to the queue (`jobId = event.id` → re-publishing is a no-op), marks them published in the same transaction. Broker down → batch rolls back, relay backs off (max 30 s), nothing is lost. |
+| **Email worker** | `notifications` queue | The `email_notifications` row is created as `pending` in the payment transaction, so the UI shows it immediately. The worker renders from the order snapshot and sends via SMTP. Retries with exponential backoff: 8 attempts from 5 s (≈10 min in total). Every attempt updates `attempts`/`last_error`; after the last one the row is `failed` (dead letter) and the job is kept in Redis for 30 days for replay. |
 | **Refund worker** | `refunds` queue | Calls the simulated refund provider, applies *refund succeeds / fails* transition, with retries. |
 
 Why a periodic sweeper rather than one delayed job per order: it needs no per-order state in
