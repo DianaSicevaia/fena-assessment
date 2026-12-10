@@ -50,6 +50,10 @@ export function sourcePaymentStatuses(event: OrderEvent): readonly PaymentStatus
   return RULES[event].from;
 }
 
+export function targetState(event: OrderEvent): OrderState {
+  return { ...RULES[event].to };
+}
+
 export function canTransition(state: OrderState, event: OrderEvent): boolean {
   return RULES[event].from.includes(state.paymentStatus);
 }

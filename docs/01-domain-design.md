@@ -193,23 +193,28 @@ stateDiagram-v2
 | Refund fails (final) | `confirmed` | `paid` | refund record `failed`; customer may request again |
 
 ### 4.3 Concurrency guarantees
-Every transition is a **conditional update** that only succeeds from an allowed state:
+Every transition takes a row lock on the order and re-checks state with the database clock
+before writing:
 
-```sql
--- pay
-UPDATE orders SET payment_status='paid', order_status='confirmed', paid_at=now(), version=version+1
- WHERE id=$1 AND payment_status IN ('pending','failed') AND expires_at > now();
--- expire
-UPDATE orders SET payment_status='expired', order_status='cancelled', expired_at=now(), version=version+1
- WHERE id=$1 AND payment_status IN ('pending','failed') AND expires_at <= now();
-```
+- **Payment:** the (simulated) provider is called *outside* any transaction, so a slow
+  provider never holds locks. The transaction then runs `SELECT … FOR UPDATE` on the order,
+  validates `paymentStatus` with the state machine and `now() < expires_at`, and writes the
+  new status, the attempt, coupon redemption, the customer counter and the outbox event.
+- **Expiry sweeper:** claims due rows with
+  `SELECT … WHERE payment_status IN ('pending','failed') AND expires_at <= now() FOR UPDATE SKIP LOCKED`
+  and transitions them in the same statement. Products are then locked in id order (the same
+  order that order creation uses), so the two can never deadlock.
 
-- **Pay vs. expire at the 10-minute boundary:** both statements are guarded by `expires_at`
-  with the database clock, so exactly one can win. A payment after `expires_at` is rejected even
-  if the expiry job has not run yet — correctness does not depend on the job's timing.
-- **Double click on "Pay" / "Refund":** the second conditional update affects 0 rows →
-  `409 INVALID_STATE`. `POST` endpoints also accept an `Idempotency-Key` header so a client retry
-  returns the original result instead of an error.
+- **Pay vs. expire at the 10-minute boundary:** both sides lock the same row and re-check
+  `expires_at` against the database clock, so exactly one wins. A payment after `expires_at`
+  is rejected with `409 ORDER_EXPIRED` even if the sweeper has not run yet: correctness does
+  not depend on the job's timing. A row locked by an in-flight payment is skipped by the sweeper
+  and picked up on the next tick if the payment did not commit.
+- **Double click on "Pay" / "Refund":** the second request waits for the lock, then sees the new
+  status → `409 INVALID_STATE`. `POST` endpoints also accept an `Idempotency-Key` header so a
+  client retry returns the original result instead of an error.
+- **A successful charge that loses the race** (window closed between the provider call and the
+  transaction) is rejected. In production this must trigger an automatic refund (see §9.6).
 - **One refund per order:** `refunds.order_id` is UNIQUE. A refund that finally failed is
   re-requested by resetting the same row to `pending`, guarded by a conditional update.
 
@@ -371,7 +376,10 @@ Errors use one shape: `{ "error": { "code": "COUPON_EXPIRED", "message": "...", 
 | `VALIDATION_ERROR` | 400 |
 | `CUSTOMER_NOT_FOUND`, `PRODUCT_NOT_FOUND`, `ORDER_NOT_FOUND` | 404 |
 | `PRODUCT_NOT_AVAILABLE_IN_CURRENCY`, `COUPON_NOT_FOUND`, `COUPON_EXPIRED`, `COUPON_ALREADY_USED`, `COUPON_INVALID`, `COUPON_NOT_APPLICABLE`, `IDEMPOTENCY_KEY_REUSED` | 422 |
-| `INSUFFICIENT_STOCK`, `INVALID_STATE` | 409 |
+| `INSUFFICIENT_STOCK`, `INVALID_STATE`, `ORDER_EXPIRED` | 409 |
+
+A declined payment is a business result, not an HTTP error: `POST /orders/:id/payments` returns
+201 with payment status `failed`, and the attempt is recorded.
 
 `POST /orders` returns 201 for a new order and 200 when an `Idempotency-Key` replay returns the
 existing one. A key reused by a different customer is rejected.

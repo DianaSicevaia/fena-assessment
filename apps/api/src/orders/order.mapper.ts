@@ -1,7 +1,17 @@
-import type { Order, OrderEvent, OrderItem } from '../generated/prisma/client';
+import type { Order, OrderEvent, OrderItem, PaymentAttempt, Prisma } from '../generated/prisma/client';
 import { availableActions, type OrderAction } from './domain/order-state-machine';
 
-export type OrderWithRelations = Order & { items: OrderItem[]; events: OrderEvent[] };
+export const ORDER_DETAIL_INCLUDE = {
+  items: { orderBy: { productName: 'asc' } },
+  events: { orderBy: { createdAt: 'asc' } },
+  paymentAttempts: { orderBy: { createdAt: 'desc' } },
+} satisfies Prisma.OrderInclude;
+
+export type OrderWithRelations = Order & {
+  items: OrderItem[];
+  events: OrderEvent[];
+  paymentAttempts: PaymentAttempt[];
+};
 
 export interface OrderLineDto {
   productId: string;
@@ -48,7 +58,15 @@ export interface OrderDetailDto extends Omit<OrderSummaryDto, 'customerEmail' | 
   expiredAt: string | null;
   refundedAt: string | null;
   availableActions: OrderAction[];
-  events: { type: string; fromStatus: string | null; toStatus: string | null; createdAt: string; metadata: unknown }[];
+  paymentAttempts: {
+    id: string;
+    outcome: PaymentAttempt['outcome'];
+    failureReason: string | null;
+    amountMinor: number;
+    providerReference: string | null;
+    createdAt: string;
+  }[];
+  events:{ type: string; fromStatus: string | null; toStatus: string | null; createdAt: string; metadata: unknown }[];
 }
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
@@ -107,6 +125,14 @@ export function toOrderDetail(order: OrderWithRelations, now: Date = new Date())
     expiredAt: iso(order.expiredAt),
     refundedAt: iso(order.refundedAt),
     availableActions: availableActions(order, order.expiresAt, now),
+    paymentAttempts: order.paymentAttempts.map((a) => ({
+      id: a.id,
+      outcome: a.outcome,
+      failureReason: a.failureReason,
+      amountMinor: a.amountMinor,
+      providerReference: a.providerReference,
+      createdAt: a.createdAt.toISOString(),
+    })),
     events: order.events.map((e) => ({
       type: e.type,
       fromStatus: e.fromStatus,

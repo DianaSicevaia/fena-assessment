@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { dbNow, isUniqueViolation, UUID_RE, type Db } from '../common/db';
 import { DomainError } from '../common/errors';
-import { Prisma, type Customer, type DiscountCoupon } from '../generated/prisma/client';
+import type { Customer, DiscountCoupon } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { checkCouponEligibility } from './domain/coupon-eligibility';
 import { percentToBasisPoints } from './domain/money';
@@ -10,10 +11,14 @@ import { INITIAL_ORDER_STATE } from './domain/order-state-machine';
 import { priceOrder, type OrderTotals, type PricedLine } from './domain/pricing';
 import type { Currency, ProductCategory } from './domain/types';
 import { vatRateFor } from './domain/vat';
-import { toOrderDetail, toOrderSummary, type OrderDetailDto, type OrderSummaryDto } from './order.mapper';
+import {
+  ORDER_DETAIL_INCLUDE,
+  toOrderDetail,
+  toOrderSummary,
+  type OrderDetailDto,
+  type OrderSummaryDto,
+} from './order.mapper';
 import { MAX_QUANTITY, type CreateOrderInput, type ListOrdersQuery } from './orders.schemas';
-
-type Db = Prisma.TransactionClient;
 
 interface DraftLine extends PricedLine {
   productName: string;
@@ -49,13 +54,6 @@ export interface QuoteDto {
   }[];
   totals: OrderTotals;
 }
-
-const ORDER_DETAIL_INCLUDE = {
-  items: { orderBy: { productName: 'asc' } },
-  events: { orderBy: { createdAt: 'asc' } },
-} satisfies Prisma.OrderInclude;
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @Injectable()
 export class OrdersService {
@@ -111,7 +109,7 @@ export class OrdersService {
         const draft = await this.buildDraft(tx, input);
         const id = randomUUID();
         // Use the database clock so expiry checks (also done in SQL) agree with it.
-        const [{ now }] = (await tx.$queryRaw<{ now: Date }[]>`SELECT now() AS now`) as [{ now: Date }];
+        const now = await dbNow(tx);
 
         await this.reserveStock(tx, draft.lines);
         if (draft.coupon) await this.reserveCoupon(tx, draft.coupon.record.id, id);
@@ -329,8 +327,4 @@ function mergeItems(items: CreateOrderInput['items']): CreateOrderInput['items']
     throw new DomainError('VALIDATION_ERROR', `Quantity per product cannot exceed ${MAX_QUANTITY}`, { productIds: over });
   }
   return [...merged].map(([productId, quantity]) => ({ productId, quantity }));
-}
-
-function isUniqueViolation(err: unknown): boolean {
-  return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
 }

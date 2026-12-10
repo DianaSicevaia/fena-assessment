@@ -18,6 +18,8 @@ export const ERROR_HTTP_STATUS = {
   IDEMPOTENCY_KEY_REUSED: HttpStatus.UNPROCESSABLE_ENTITY,
   INSUFFICIENT_STOCK: HttpStatus.CONFLICT,
   INVALID_STATE: HttpStatus.CONFLICT,
+  /** The 10-minute payment window has elapsed (even if the sweeper has not marked it yet). */
+  ORDER_EXPIRED: HttpStatus.CONFLICT,
 } as const satisfies Record<string, HttpStatus>;
 
 export type ErrorCode = keyof typeof ERROR_HTTP_STATUS;

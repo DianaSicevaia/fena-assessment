@@ -40,6 +40,25 @@ Idempotency-Key: demo-key-0001
 ### Order details
 GET {{base}}/orders/{{created.response.body.id}}
 
+### Simulate a declined payment (order stays payable, status "failed")
+POST {{base}}/orders/{{created.response.body.id}}/payments
+Content-Type: application/json
+
+{ "outcome": "failure" }
+
+### Simulate a successful payment (→ confirmed / paid, outbox event for the email)
+POST {{base}}/orders/{{created.response.body.id}}/payments
+Content-Type: application/json
+Idempotency-Key: demo-pay-0001
+
+{ "outcome": "success" }
+
+### Paying again → 409 INVALID_STATE
+POST {{base}}/orders/{{created.response.body.id}}/payments
+Content-Type: application/json
+
+{ "outcome": "success" }
+
 ### List orders for a customer
 GET {{base}}/orders?email=alice@example.com&limit=10
 

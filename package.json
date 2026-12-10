@@ -11,6 +11,8 @@
     "db:migrate": "pnpm --filter @fena/api db:migrate",
     "db:seed": "pnpm --filter @fena/api db:seed",
     "db:reset": "pnpm --filter @fena/api db:reset",
-    "dev:api": "pnpm --filter @fena/api dev"
+    "dev:api": "pnpm --filter @fena/api dev",
+    "dev:worker": "pnpm --filter @fena/api dev:worker",
+    "test": "pnpm --filter @fena/api test"
   }
 }

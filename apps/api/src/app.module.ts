@@ -5,10 +5,11 @@ import { CatalogController } from './catalog/catalog.controller';
 import { HttpExceptionFilter } from './common/http-exception.filter';
 import { HealthController } from './health/health.controller';
 import { OrdersModule } from './orders/orders.module';
+import { PaymentsModule } from './payments/payments.module';
 import { PrismaModule } from './prisma/prisma.module';
 
 @Module({
-  imports: [ConfigModule.forRoot({ isGlobal: true }), PrismaModule, OrdersModule],
+  imports: [ConfigModule.forRoot({ isGlobal: true }), PrismaModule, OrdersModule, PaymentsModule],
   controllers: [HealthController, CatalogController],
   providers: [{ provide: APP_FILTER, useClass: HttpExceptionFilter }],
 })
