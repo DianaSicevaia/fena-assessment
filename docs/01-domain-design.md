@@ -1,9 +1,9 @@
 # 01 — Orders Module: Domain & Data Design
 
-Status: **draft for review**. This document fixes the domain model, business rules and
-data schema before any code is written. Open questions for the Product Manager are
-collected in §9; every assumption below is marked **[A#]** so it can be traced to the
-README later.
+Status: **implemented**. This document was written before any code to fix the domain model,
+business rules and data schema, and kept up to date as the stages were built. The questions
+raised for the Product Manager and their answers are in §9. Every assumption is marked **[A#]**
+and summarised in the [README](../README.md#assumptions-and-limitations).
 
 ---
 
@@ -196,28 +196,44 @@ stateDiagram-v2
 Every transition takes a row lock on the order and re-checks state with the database clock
 before writing:
 
-- **Payment:** the (simulated) provider is called *outside* any transaction, so a slow
-  provider never holds locks. The transaction then runs `SELECT … FOR UPDATE` on the order,
-  validates `paymentStatus` with the state machine and `now() < expires_at`, and writes the
-  new status, the attempt, coupon redemption, the customer counter and the outbox event.
+- **Payment** happens in three steps, so a slow provider never holds locks and a customer is
+  never charged twice:
+  1. *Claim:* a short transaction locks the order (`SELECT … FOR UPDATE`), checks
+     `paymentStatus` with the state machine and `clock_timestamp() < expires_at`, refuses with
+     `409 PAYMENT_IN_PROGRESS` if another attempt holds an unexpired claim, and stores
+     `payment_claim_id` / `payment_claim_expires_at` (30 s, `PAYMENT_CLAIM_TTL_SECONDS`).
+  2. *Charge:* the (simulated) provider is called outside any transaction, with the claim id as
+     its idempotency key. If the call throws, the claim is released at once.
+  3. *Complete:* the order is locked again and the result is written only if
+     `payment_claim_id` is still this attempt's: the new status, the attempt, coupon redemption,
+     the customer counter and the outbox event, and the claim is cleared. The window is not
+     re-checked, because the attempt started inside it.
+
+  The claim is a lease: if the process dies mid-payment it lapses and the order can be paid or
+  expired again.
 - **Expiry sweeper:** claims due rows with
   `SELECT … WHERE payment_status IN ('pending','failed') AND expires_at <= now() FOR UPDATE SKIP LOCKED`
-  and transitions them in the same statement. Products are then locked in id order (the same
+  (skipping orders with an unexpired payment claim) and transitions them in the same statement. Products are then locked in byte order of their id (`COLLATE "C"`, the same
   order that order creation uses), so the two can never deadlock.
 
 - **Pay vs. expire at the 10-minute boundary:** both sides lock the same row and re-check
-  `expires_at` against the database clock, so exactly one wins. A payment after `expires_at`
-  is rejected with `409 ORDER_EXPIRED` even if the sweeper has not run yet: correctness does
-  not depend on the job's timing. A row locked by an in-flight payment is skipped by the sweeper
-  and picked up on the next tick if the payment did not commit.
-- **Double click on "Pay":** the second request waits for the lock, then sees the new
-  status → `409 INVALID_STATE`. `POST /orders` and payments also accept an `Idempotency-Key`
+  `expires_at` against the database clock, so exactly one wins. The payment reads the clock
+  *after* taking the lock, with `clock_timestamp()` (`now()` is frozen at the start of the
+  transaction), so a payment that waited for the lock past the deadline is refused. A payment started after
+  `expires_at` is rejected with `409 ORDER_EXPIRED` even if the sweeper has not run yet:
+  correctness does not depend on the job's timing. A payment started before it holds a claim,
+  and the sweeper leaves claimed orders alone, so a charge confirmed a moment after the deadline is
+  recorded rather than taken from the customer and then refused.
+- **Double click on "Pay"** (or two tabs): the second request waits for the lock, then finds the
+  first attempt's claim → `409 PAYMENT_IN_PROGRESS`, or the new status → `409 INVALID_STATE`. Either
+  way it never reaches the provider. `POST /orders` and payments also accept an `Idempotency-Key`
   header so a client retry returns the original result instead of an error.
 - **Double click on "Refund":** the second request waits for the lock, sees `refund_pending`
   and returns `200` with the current state; only the first one writes the `RefundRequested`
   event (tested with 10 concurrent requests).
-- **A successful charge that loses the race** (window closed between the provider call and the
-  transaction) is rejected. In production this must trigger an automatic refund (see §9.6).
+- **A successful charge that loses its claim** (the provider took longer than the claim, and the
+  order expired or was claimed again meanwhile) is not applied. In production this must trigger an
+  automatic refund (see §9.6).
 - **One refund per order:** `refunds.order_id` is UNIQUE. A refund that finally failed is
   re-requested by resetting the same row to `pending`, guarded by a conditional update.
 
@@ -227,10 +243,11 @@ before writing:
 
 | Process | Trigger | Guarantee |
 |---|---|---|
-| **Expiry sweeper** | Repeatable job every 15 s (BullMQ job scheduler → runs once per tick across all worker instances) | Selects `payment_status IN ('pending','failed') AND expires_at <= now()` in batches with `FOR UPDATE SKIP LOCKED`, applies the *expire* transition. Idempotent; after a restart/outage it simply catches up. |
+| **Expiry sweeper** | Repeatable job every 15 s (BullMQ job scheduler → runs once per tick across all worker instances) | Selects `payment_status IN ('pending','failed') AND expires_at <= now()` in batches with `FOR UPDATE SKIP LOCKED`, skips orders a payment attempt is holding (unexpired claim), applies the *expire* transition. Idempotent; after a restart/outage it simply catches up. |
 | **Outbox relay** | Polls `outbox_events` every 1 s | Claims a batch with `FOR UPDATE SKIP LOCKED`, publishes to the queue (`jobId = event.id` → re-publishing is a no-op), marks them published in the same transaction. Broker down → batch rolls back, relay backs off (max 30 s), nothing is lost. |
 | **Email worker** | `notifications` queue | The `email_notifications` row is created as `pending` in the payment transaction, so the UI shows it immediately. The worker renders from the order snapshot and sends via SMTP. Retries with exponential backoff: 8 attempts from 5 s (≈10 min in total). Every attempt updates `attempts`/`last_error`; after the last one the row is `failed` (dead letter) and the job is kept in Redis for 30 days for replay. |
-| **Refund worker** | `refunds` queue | Calls the (simulated) refund provider outside any transaction, with an idempotency key per refund request, then applies *refund succeeds* under the order row lock: release stock, `completed -= 1`, outbox `OrderRefunded` → `refund_confirmation` email. Retries: 5 attempts from 2 s (≈30 s). After the last one the refund is `failed`, the order is `paid` again and the customer may request it again (same row reset, new provider key). A duplicate or concurrent job finds the order no longer `refund_pending` and does nothing. |
+| **Refund worker** | `refunds` queue | Calls the (simulated) refund provider outside any transaction, with an idempotency key per refund request, then applies *refund succeeds* under the order row lock: release stock, `completed -= 1`, outbox `OrderRefunded` → `refund_confirmation` email. Retries: 5 attempts from 2 s (≈30 s). After the last one the refund is `failed`, the order is `paid` again and the customer may request it again (same row reset, new provider key). A duplicate or concurrent job finds the order no longer `refund_pending` and does nothing. If the provider succeeded but recording the result failed, the refund is **never** marked failed (the customer could then be refunded twice); it stays pending for the reconciler. |
+| **Refund reconciler** | Same maintenance tick as the sweeper | Refunds still `pending` 10 minutes after the request (`REFUND_STALE_AFTER_MS`; job lost, or database down while recording) get a new `RefundRequested` outbox event, at most once per interval. The worker calls the provider again with the same idempotency key, so an already-made refund is only recorded. |
 
 Why a periodic sweeper rather than one delayed job per order: it needs no per-order state in
 Redis, survives Redis data loss and restarts without special handling, and the business rule
@@ -324,6 +341,7 @@ erDiagram
 | expires_at | timestamptz | created_at + 10 min |
 | paid_at, expired_at, refunded_at | timestamptz null | |
 | idempotency_key | text null UNIQUE | creation retries |
+| payment_claim_id, payment_claim_expires_at | uuid / timestamptz null | the payment attempt currently with the provider (§4.3); both set or both null (CHECK) |
 | version | int | incremented on every transition |
 | created_at, updated_at | timestamptz | |
 
@@ -373,7 +391,7 @@ UNIQUE `(order_id, type)`. Makes email state visible in the UI and API.
 | `GET /orders/:id` | Detail: lines, totals, statuses, attempts, refund, email state, timeline |
 | `POST /orders/:id/payments` | Simulated attempt, body `{ "outcome": "success" \| "failure" }` |
 | `POST /orders/:id/refund` | Request a full refund; `202` + `refund_pending`, processed by the worker |
-| `GET /health` | Liveness/readiness (DB, Redis) |
+| `GET /health` | Liveness: database reachable (`503` otherwise). Redis/worker checks are listed under production readiness in the README |
 
 Errors use one shape: `{ "error": { "code": "COUPON_EXPIRED", "message": "...", "details": {...} } }`.
 
@@ -382,7 +400,7 @@ Errors use one shape: `{ "error": { "code": "COUPON_EXPIRED", "message": "...", 
 | `VALIDATION_ERROR` | 400 |
 | `CUSTOMER_NOT_FOUND`, `PRODUCT_NOT_FOUND`, `ORDER_NOT_FOUND` | 404 |
 | `PRODUCT_NOT_AVAILABLE_IN_CURRENCY`, `COUPON_NOT_FOUND`, `COUPON_EXPIRED`, `COUPON_ALREADY_USED`, `COUPON_INVALID`, `COUPON_NOT_APPLICABLE`, `IDEMPOTENCY_KEY_REUSED` | 422 |
-| `INSUFFICIENT_STOCK`, `INVALID_STATE`, `ORDER_EXPIRED` | 409 |
+| `INSUFFICIENT_STOCK`, `INVALID_STATE`, `ORDER_EXPIRED`, `PAYMENT_IN_PROGRESS` | 409 |
 
 A declined payment is a business result, not an HTTP error: `POST /orders/:id/payments` returns
 201 with payment status `failed`, and the attempt is recorded.
@@ -429,8 +447,9 @@ These were raised as open questions and confirmed by the Product Manager:
 3. A completed refund decrements `completedOrdersCount`.
 4. Customers cannot cancel an unpaid order; it expires after the payment window.
 5. An order with a 100% coupon still goes through the (simulated) payment step.
-6. A real payment that arrives after expiry would need an automatic refund. This is out of scope
-   for the simulation and noted for production.
+6. A real payment confirmed after its claim lapsed (provider slower than 30 s) and the order
+   expired would need an automatic refund. This is out of scope for the simulation and noted for
+   production.
 
 ## 10. Initial data
 

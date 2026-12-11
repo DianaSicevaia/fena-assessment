@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { dbNow, isUniqueViolation, UUID_RE, type Db } from '../common/db';
 import { DomainError } from '../common/errors';
 import { canTransition, transition, type OrderEvent } from '../orders/domain/order-state-machine';
@@ -6,7 +8,7 @@ import { lockOrder, type LockedOrder } from '../orders/order-lock';
 import type { OrderDetailDto } from '../orders/order.mapper';
 import { OrdersService } from '../orders/orders.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { PaymentGateway, type SimulatedOutcome } from './payment-gateway';
+import { PaymentGateway, type ChargeResult, type SimulatedOutcome } from './payment-gateway';
 
 @Injectable()
 export class PaymentsService {
@@ -14,15 +16,33 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     private readonly orders: OrdersService,
     private readonly gateway: PaymentGateway,
-  ) {}
+    config: ConfigService,
+  ) {
+    this.claimTtlMs = Number(config.get('PAYMENT_CLAIM_TTL_SECONDS') ?? 30) * 1000;
+  }
+
+  /** How long one attempt may hold the order while waiting for the provider. */
+  private readonly claimTtlMs: number;
 
   /**
-   * Records a (simulated) payment attempt and applies its result (docs/01 §4.2).
+   * Records a (simulated) payment attempt and applies its result (docs/01 §4.2, §4.3).
    *
-   * The provider is called OUTSIDE the database transaction so that a slow provider never
-   * holds row locks. The transaction then locks the order row and re-checks state and the
-   * payment window with the database clock, so a concurrent payment or the expiry sweeper
-   * cannot both win.
+   * Three steps, so that a slow provider never holds row locks and a customer is never
+   * charged twice:
+   *
+   * 1. **Claim** (short transaction, order row locked): check the state and the payment
+   *    window against the database clock, refuse if another attempt holds the order
+   *    (`PAYMENT_IN_PROGRESS`), then store this attempt's id with a short expiry. A second
+   *    "Pay" in another tab therefore never reaches the provider.
+   * 2. **Charge** outside any transaction, with the attempt id as the provider's
+   *    idempotency key.
+   * 3. **Complete** (order row locked): only the attempt that still holds the claim may
+   *    write the result. The window is not checked again: the attempt started inside it,
+   *    and the expiry sweeper skips claimed orders, so a charge that succeeds a moment
+   *    after the deadline is recorded instead of being taken and then refused.
+   *
+   * If the process dies between the steps, the claim lapses (`PAYMENT_CLAIM_TTL_SECONDS`)
+   * and the order can be paid or expired again.
    */
   async attempt(
     orderId: string,
@@ -36,57 +56,27 @@ export class PaymentsService {
       if (replay) return { order: replay, created: false };
     }
 
-    const order = await this.prisma.order.findUnique({ where: { id: orderId } });
-    if (!order) throw new DomainError('ORDER_NOT_FOUND', 'Order not found');
-    // Fail fast before touching the provider; authoritative check happens under lock below.
-    assertPayable(order, new Date());
+    const claim = await this.claim(orderId);
 
-    const result = await this.gateway.charge({
-      orderId,
-      amountMinor: order.totalMinor,
-      currency: order.currency,
-      simulate: outcome,
-    });
-    const event: OrderEvent = result.ok ? 'PAYMENT_SUCCEEDED' : 'PAYMENT_FAILED';
+    let result: ChargeResult;
+    try {
+      result = await this.gateway.charge({
+        orderId,
+        amountMinor: claim.order.totalMinor,
+        currency: claim.order.currency,
+        idempotencyKey: claim.id,
+        simulate: outcome,
+      });
+    } catch (err) {
+      // No result from the provider: free the order at once instead of waiting for the
+      // claim to lapse. (A real adapter would first ask the provider whether the charge
+      // went through, using the same idempotency key.)
+      await this.release(orderId, claim.id).catch(() => undefined);
+      throw err;
+    }
 
     try {
-      await this.prisma.$transaction(async (tx) => {
-        const now = await dbNow(tx);
-        const locked = await lockOrder(tx, orderId);
-        // In production a successful charge rejected here (window closed meanwhile) must
-        // trigger an automatic refund with the provider; see docs/01 §9.6.
-        assertPayable(locked, now);
-        const next = transition(locked, event);
-
-        await tx.order.update({
-          where: { id: orderId },
-          data: { ...next, paidAt: result.ok ? now : undefined, version: { increment: 1 } },
-        });
-        await tx.paymentAttempt.create({
-          data: {
-            orderId,
-            outcome: result.ok ? 'succeeded' : 'failed',
-            failureReason: result.ok ? null : result.failureReason,
-            amountMinor: order.totalMinor,
-            currency: order.currency,
-            providerReference: result.providerReference,
-            idempotencyKey: idempotencyKey ?? null,
-            createdAt: now,
-          },
-        });
-        await tx.orderEvent.create({
-          data: {
-            orderId,
-            type: event,
-            fromStatus: locked.paymentStatus,
-            toStatus: next.paymentStatus,
-            createdAt: now,
-            metadata: { providerReference: result.providerReference, ...(result.ok ? {} : { failureReason: result.failureReason }) },
-          },
-        });
-
-        if (result.ok) await this.onPaid(tx, orderId, order.customerId, order.customerEmail, now);
-      });
+      await this.complete(orderId, claim.id, result, idempotencyKey);
     } catch (err) {
       if (idempotencyKey && isUniqueViolation(err)) {
         const replay = await this.replay(orderId, idempotencyKey);
@@ -96,6 +86,92 @@ export class PaymentsService {
     }
 
     return { order: await this.orders.getById(orderId), created: true };
+  }
+
+  /** Step 1: reserve the order for this attempt. */
+  private async claim(orderId: string): Promise<{ id: string; order: LockedOrder }> {
+    return this.prisma.$transaction(async (tx) => {
+      const order = await lockOrder(tx, orderId);
+      // After the lock: a request that waited behind another one must see the time it
+      // actually gets to write, or it could slip past expires_at.
+      const now = await dbNow(tx);
+      assertPayable(order, now);
+      if (order.paymentClaimExpiresAt && order.paymentClaimExpiresAt > now) {
+        throw new DomainError('PAYMENT_IN_PROGRESS', 'A payment for this order is already being processed', {
+          retryAfterSeconds: Math.ceil((order.paymentClaimExpiresAt.getTime() - now.getTime()) / 1000),
+        });
+      }
+      const id = randomUUID();
+      await tx.order.update({
+        where: { id: orderId },
+        data: { paymentClaimId: id, paymentClaimExpiresAt: new Date(now.getTime() + this.claimTtlMs) },
+      });
+      return { id, order };
+    });
+  }
+
+  /** Step 3: record the provider's answer, if this attempt still holds the order. */
+  private async complete(orderId: string, claimId: string, result: ChargeResult, idempotencyKey?: string): Promise<void> {
+    const event: OrderEvent = result.ok ? 'PAYMENT_SUCCEEDED' : 'PAYMENT_FAILED';
+    await this.prisma.$transaction(async (tx) => {
+      const locked = await lockOrder(tx, orderId);
+      const now = await dbNow(tx);
+      if (locked.paymentClaimId !== claimId) {
+        // The claim lapsed (the provider took longer than PAYMENT_CLAIM_TTL_SECONDS) and the
+        // order was expired or claimed again meanwhile. In production a successful charge
+        // rejected here must be refunded automatically; see docs/01 §9.6.
+        if (locked.paymentStatus === 'expired') {
+          throw new DomainError('ORDER_EXPIRED', 'The payment window for this order closed before the payment was confirmed');
+        }
+        throw new DomainError('INVALID_STATE', 'The payment took too long to confirm and was not applied', {
+          paymentStatus: locked.paymentStatus,
+        });
+      }
+      const next = transition(locked, event);
+
+      await tx.order.update({
+        where: { id: orderId },
+        data: {
+          ...next,
+          paidAt: result.ok ? now : undefined,
+          paymentClaimId: null,
+          paymentClaimExpiresAt: null,
+          version: { increment: 1 },
+        },
+      });
+      await tx.paymentAttempt.create({
+        data: {
+          orderId,
+          outcome: result.ok ? 'succeeded' : 'failed',
+          failureReason: result.ok ? null : result.failureReason,
+          amountMinor: locked.totalMinor,
+          currency: locked.currency,
+          providerReference: result.providerReference,
+          idempotencyKey: idempotencyKey ?? null,
+          createdAt: now,
+        },
+      });
+      await tx.orderEvent.create({
+        data: {
+          orderId,
+          type: event,
+          fromStatus: locked.paymentStatus,
+          toStatus: next.paymentStatus,
+          createdAt: now,
+          metadata: { providerReference: result.providerReference, ...(result.ok ? {} : { failureReason: result.failureReason }) },
+        },
+      });
+
+      if (result.ok) await this.onPaid(tx, orderId, locked.customerId, locked.customerEmail, now);
+    });
+  }
+
+  /** Gives the order back after an attempt that got no answer from the provider. */
+  private async release(orderId: string, claimId: string): Promise<void> {
+    await this.prisma.order.updateMany({
+      where: { id: orderId, paymentClaimId: claimId },
+      data: { paymentClaimId: null, paymentClaimExpiresAt: null },
+    });
   }
 
   /** Side effects of a successful payment, in the same transaction as the status change. */

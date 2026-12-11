@@ -1,5 +1,6 @@
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { compareLockOrder } from '../src/orders/stock';
 import { createTestApp, resetDatabase, type TestContext } from './setup/test-app';
 
 let ctx: TestContext;
@@ -335,5 +336,14 @@ describe('GET /products', () => {
     expect(byId['prod-three-seat-sofa']).toMatchObject({ stockStatus: 'out_of_stock', available: false, maxQuantity: 0 });
     expect(byId['prod-walnut-bookshelf']).toMatchObject({ stockStatus: 'backorder', available: true, maxQuantity: null });
     expect(byId['prod-desk-lamp']).toMatchObject({ stockStatus: 'low_stock', maxQuantity: 1 });
+  });
+});
+
+describe('product lock order', () => {
+  it('is the same in JavaScript (reserve) and in Postgres (release), so they cannot deadlock', async () => {
+    const ids = ['prod-b', 'Prod-A', 'prod_a', 'prod-a', 'PROD-Z', 'prod.1', 'prod-10', 'prod-9', 'zed', 'Émile', 'émile', 'apple'];
+    const rows = await ctx.prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM unnest(${ids}::text[]) AS t(id) ORDER BY id COLLATE "C"`;
+    expect([...ids].sort(compareLockOrder)).toEqual(rows.map((r) => r.id));
   });
 });

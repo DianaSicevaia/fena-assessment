@@ -70,6 +70,8 @@ export interface OrderDetailDto extends Omit<OrderSummaryDto, 'customerEmail' | 
   expiredAt: string | null;
   refundedAt: string | null;
   availableActions: OrderAction[];
+  /** A payment attempt is with the provider; "pay" is unavailable until it finishes. */
+  paymentInProgress: boolean;
   paymentAttempts: {
     id: string;
     outcome: PaymentAttempt['outcome'];
@@ -116,6 +118,7 @@ export function toOrderSummary(order: Order & { _count: { items: number } }): Or
 }
 
 export function toOrderDetail(order: OrderWithRelations, now: Date = new Date()): OrderDetailDto {
+  const paymentInProgress = order.paymentClaimExpiresAt !== null && order.paymentClaimExpiresAt > now;
   return {
     id: order.id,
     orderNumber: order.orderNumber,
@@ -153,7 +156,8 @@ export function toOrderDetail(order: OrderWithRelations, now: Date = new Date())
     paidAt: iso(order.paidAt),
     expiredAt: iso(order.expiredAt),
     refundedAt: iso(order.refundedAt),
-    availableActions: availableActions(order, order.expiresAt, now),
+    availableActions: availableActions(order, order.expiresAt, now).filter((a) => a !== 'pay' || !paymentInProgress),
+    paymentInProgress,
     paymentAttempts: order.paymentAttempts.map((a) => ({
       id: a.id,
       outcome: a.outcome,

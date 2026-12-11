@@ -162,7 +162,9 @@ describe('payment vs. expiry race at the 10-minute boundary', () => {
     for (const o of paid) {
       expect(o.orderStatus).toBe('confirmed');
       expect(o.paymentAttempts.filter((a) => a.outcome === 'succeeded')).toHaveLength(1);
-      expect(o.paidAt!.getTime()).toBeLessThan(o.expiresAt.getTime());
+      // A payment that claimed the order inside the window may be confirmed a moment after
+      // it (the sweeper waits for it); here the provider answers instantly.
+      expect(o.paidAt!.getTime()).toBeLessThan(o.expiresAt.getTime() + 1_000);
       expect(o.expiredAt).toBeNull();
     }
     for (const o of expired) {

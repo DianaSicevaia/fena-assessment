@@ -7,8 +7,3 @@ allowBuilds:
   esbuild: true
   msgpackr-extract: false
   prisma: true
-minimumReleaseAgeExclude:
-  - react-router@8.5.4
-  - '@testing-library/user-event@14.6.15'
-  - jsdom@31.1.0
-  - lru-cache@11.6.0

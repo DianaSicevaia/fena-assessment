@@ -64,6 +64,13 @@ describe('OrderPage — payment', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('The 10-minute payment window has closed');
   });
 
+  it('shows a payment in progress elsewhere and blocks paying meanwhile', async () => {
+    renderOrder(orderFixture({ paymentInProgress: true, availableActions: [] }));
+    expect(await screen.findByText(/A payment is being processed/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Pay £418.80' })).toBeDisabled();
+    expect(pollInterval(orderFixture({ paymentInProgress: true }))).toBe(1000);
+  });
+
   it('describes an expired order', async () => {
     renderOrder(orderFixture({ orderStatus: 'cancelled', paymentStatus: 'expired', availableActions: [], expiredAt: new Date().toISOString() }));
     expect(await screen.findByText(/Not paid within 10 minutes/)).toBeInTheDocument();

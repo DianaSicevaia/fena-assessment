@@ -19,6 +19,7 @@ import {
   type OrderSummaryDto,
 } from './order.mapper';
 import { MAX_QUANTITY, type CreateOrderInput, type ListOrdersQuery } from './orders.schemas';
+import { compareLockOrder } from './stock';
 
 interface DraftLine extends PricedLine {
   productName: string;
@@ -274,7 +275,7 @@ export class OrdersService {
 
   /** Atomic conditional decrement per product, in id order to avoid deadlocks. */
   private async reserveStock(tx: Db, lines: readonly DraftLine[]): Promise<void> {
-    const sorted = [...lines].sort((a, b) => (a.productId < b.productId ? -1 : 1));
+    const sorted = [...lines].sort((a, b) => compareLockOrder(a.productId, b.productId));
     for (const line of sorted) {
       const updated = await tx.$executeRaw`
         UPDATE products

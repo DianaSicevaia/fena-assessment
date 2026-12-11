@@ -2,9 +2,13 @@ import { Prisma } from '../generated/prisma/client';
 
 export type Db = Prisma.TransactionClient;
 
-/** Current database time. Inside a transaction this is the transaction start time. */
+/**
+ * Current database time, read when called (`clock_timestamp()`, not `now()`: inside a
+ * transaction `now()` is frozen at the transaction start, which can be before a lock wait).
+ * Take it after locking when it decides something, e.g. whether a payment window is still open.
+ */
 export async function dbNow(db: Db): Promise<Date> {
-  const rows = await db.$queryRaw<{ now: Date }[]>`SELECT now() AS now`;
+  const rows = await db.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
   return rows[0]!.now;
 }
 

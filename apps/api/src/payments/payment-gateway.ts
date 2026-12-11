@@ -8,6 +8,8 @@ export interface ChargeRequest {
   orderId: string;
   amountMinor: number;
   currency: Currency;
+  /** One per attempt: a retried call for the same attempt is never charged twice. */
+  idempotencyKey: string;
   /** Simulation only: the customer chooses the result in the UI. */
   simulate: SimulatedOutcome;
 }
@@ -18,7 +20,7 @@ export type ChargeResult =
 
 /**
  * Seam for a real payment provider. The production adapter would call the provider's
- * API (with the order id as the provider-side idempotency key) and usually receive
+ * API (with the attempt's idempotency key) and usually receive
  * the final result asynchronously via webhook.
  */
 export abstract class PaymentGateway {

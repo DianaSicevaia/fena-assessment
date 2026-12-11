@@ -3,9 +3,9 @@
 // `*_check_constraints`.
 
 generator client {
-  provider     = "prisma-client"
-  output       = "../src/generated/prisma"
-  moduleFormat = "cjs"
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "cjs"
   // Compiled output is plain .js; the default ".ts" specifiers would not resolve at runtime.
   importFileExtension = "js"
 }
@@ -110,19 +110,19 @@ model DiscountCoupon {
 }
 
 model Product {
-  id                          String           @id
-  name                        String
-  shortDescription            String           @map("short_description")
+  id                         String           @id
+  name                       String
+  shortDescription           String           @map("short_description")
   /// Negative only for backorderable products: the backordered quantity.
-  inStock                     Int              @map("in_stock")
-  allowSellingWhenOutOfStock  Boolean          @default(false) @map("allow_selling_when_out_of_stock")
-  category                    ProductCategory?
+  inStock                    Int              @map("in_stock")
+  allowSellingWhenOutOfStock Boolean          @default(false) @map("allow_selling_when_out_of_stock")
+  category                   ProductCategory?
   /// Net price (excl. VAT) in pence. Null = not sold in GBP.
-  priceGbpMinor               Int?             @map("price_gbp_minor")
+  priceGbpMinor              Int?             @map("price_gbp_minor")
   /// Net price (excl. VAT) in cents. Null = not sold in EUR.
-  priceEurMinor               Int?             @map("price_eur_minor")
-  createdAt                   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt                   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+  priceEurMinor              Int?             @map("price_eur_minor")
+  createdAt                  DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                  DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   orderItems OrderItem[]
 
@@ -132,38 +132,42 @@ model Product {
 // ─── Orders module ──────────────────────────────────────────────────────────
 
 model Order {
-  id                 String           @id @default(uuid()) @db.Uuid
+  id                    String           @id @default(uuid()) @db.Uuid
   /// Human-readable sequential number shown to customers.
-  orderNumber        Int              @unique @default(autoincrement()) @map("order_number")
-  customerId         String           @map("customer_id")
-  customerEmail      String           @map("customer_email")
-  customerName       String           @map("customer_name")
-  deliveryCountry    Country          @map("delivery_country")
-  currency           Currency
-  orderStatus        OrderStatus      @default(pending_payment) @map("order_status")
-  paymentStatus      PaymentStatus    @default(pending) @map("payment_status")
-  vatRateBp          Int              @map("vat_rate_bp")
-  couponId           String?          @map("coupon_id") @db.Uuid
-  couponCode         String?          @map("coupon_code")
-  couponPercentageBp Int?             @map("coupon_percentage_bp")
-  couponCategory     ProductCategory? @map("coupon_category")
-  subtotalMinor      Int              @map("subtotal_minor")
-  discountMinor      Int              @map("discount_minor")
-  netMinor           Int              @map("net_minor")
-  vatMinor           Int              @map("vat_minor")
-  totalMinor         Int              @map("total_minor")
-  expiresAt          DateTime         @map("expires_at") @db.Timestamptz(3)
-  paidAt             DateTime?        @map("paid_at") @db.Timestamptz(3)
-  expiredAt          DateTime?        @map("expired_at") @db.Timestamptz(3)
-  refundedAt         DateTime?        @map("refunded_at") @db.Timestamptz(3)
-  idempotencyKey     String?          @unique @map("idempotency_key")
+  orderNumber           Int              @unique @default(autoincrement()) @map("order_number")
+  customerId            String           @map("customer_id")
+  customerEmail         String           @map("customer_email")
+  customerName          String           @map("customer_name")
+  deliveryCountry       Country          @map("delivery_country")
+  currency              Currency
+  orderStatus           OrderStatus      @default(pending_payment) @map("order_status")
+  paymentStatus         PaymentStatus    @default(pending) @map("payment_status")
+  vatRateBp             Int              @map("vat_rate_bp")
+  couponId              String?          @map("coupon_id") @db.Uuid
+  couponCode            String?          @map("coupon_code")
+  couponPercentageBp    Int?             @map("coupon_percentage_bp")
+  couponCategory        ProductCategory? @map("coupon_category")
+  subtotalMinor         Int              @map("subtotal_minor")
+  discountMinor         Int              @map("discount_minor")
+  netMinor              Int              @map("net_minor")
+  vatMinor              Int              @map("vat_minor")
+  totalMinor            Int              @map("total_minor")
+  expiresAt             DateTime         @map("expires_at") @db.Timestamptz(3)
+  paidAt                DateTime?        @map("paid_at") @db.Timestamptz(3)
+  expiredAt             DateTime?        @map("expired_at") @db.Timestamptz(3)
+  refundedAt            DateTime?        @map("refunded_at") @db.Timestamptz(3)
+  idempotencyKey        String?          @unique @map("idempotency_key")
+  /// Set while a payment attempt is with the provider (docs/01 §4.3): one attempt at a time.
+  /// The claim lapses at payment_claim_expires_at if the process dies mid-payment.
+  paymentClaimId        String?          @map("payment_claim_id") @db.Uuid
+  paymentClaimExpiresAt DateTime?        @map("payment_claim_expires_at") @db.Timestamptz(3)
   /// Incremented on every status transition.
-  version            Int              @default(0)
-  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt          DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+  version               Int              @default(0)
+  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  customer           Customer             @relation(fields: [customerId], references: [id])
-  coupon             DiscountCoupon?      @relation("OrderCoupon", fields: [couponId], references: [id])
+  customer           Customer            @relation(fields: [customerId], references: [id])
+  coupon             DiscountCoupon?     @relation("OrderCoupon", fields: [couponId], references: [id])
   items              OrderItem[]
   paymentAttempts    PaymentAttempt[]
   refund             Refund?

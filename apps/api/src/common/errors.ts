@@ -20,6 +20,8 @@ export const ERROR_HTTP_STATUS = {
   INVALID_STATE: HttpStatus.CONFLICT,
   /** The 10-minute payment window has elapsed (even if the sweeper has not marked it yet). */
   ORDER_EXPIRED: HttpStatus.CONFLICT,
+  /** Another payment attempt for this order is with the provider right now. */
+  PAYMENT_IN_PROGRESS: HttpStatus.CONFLICT,
 } as const satisfies Record<string, HttpStatus>;
 
 export type ErrorCode = keyof typeof ERROR_HTTP_STATUS;

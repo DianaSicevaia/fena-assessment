@@ -16,6 +16,7 @@ const MESSAGES: Record<string, string> = {
   COUPON_NOT_APPLICABLE: 'This coupon does not apply to any product in your cart.',
   ORDER_NOT_FOUND: 'Order not found.',
   ORDER_EXPIRED: 'The 10-minute payment window has closed. The order has been cancelled.',
+  PAYMENT_IN_PROGRESS: 'A payment for this order is already being processed (perhaps in another tab). Please wait a moment.',
   INVALID_STATE: 'This action is no longer possible for the order. The page has been refreshed.',
   IDEMPOTENCY_KEY_REUSED: 'This request conflicts with an earlier one. Please try again.',
 };

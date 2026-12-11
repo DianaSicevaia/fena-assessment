@@ -15,7 +15,7 @@ import { useSession } from '../state/session';
  */
 export function pollInterval(order: OrderDetail | undefined, now: number = serverNow()): number | false {
   if (!order) return false;
-  if (order.paymentStatus === 'refund_pending') return 1000;
+  if (order.paymentStatus === 'refund_pending' || order.paymentInProgress) return 1000;
   if (order.paymentStatus === 'pending' || order.paymentStatus === 'failed') {
     // Past the window: wait for the sweeper (≤15 s) to mark it expired.
     return now >= Date.parse(order.expiresAt) ? 2000 : 10_000;
@@ -194,7 +194,14 @@ function PaymentPanel({ order }: { order: OrderDetail }) {
       {order.paymentStatus === 'failed' && lastAttempt?.failureReason && (
         <p className="danger-text">Your last payment was declined ({lastAttempt.failureReason}). You can try again.</p>
       )}
-      {remaining <= 0 && <p className="muted">The order will be cancelled shortly and the reserved stock released.</p>}
+      {order.paymentInProgress && !pay.isPending && (
+        <p className="muted" role="status">
+          A payment is being processed (perhaps in another tab). This page updates when it completes.
+        </p>
+      )}
+      {remaining <= 0 && !order.paymentInProgress && (
+        <p className="muted">The order will be cancelled shortly and the reserved stock released.</p>
+      )}
       <p className="muted small">Payments are simulated: choose the result the payment provider should return.</p>
       <div className="row">
         <button type="button" className="btn btn-primary" disabled={!canPay || pay.isPending} onClick={() => pay.mutate('success')}>

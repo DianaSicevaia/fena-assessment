@@ -1,16 +1,18 @@
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EmailNotificationProcessor } from '../src/notifications/email-notification.processor';
 import { Mailer, type MailMessage } from '../src/notifications/mailer';
 import { OrderExpiryService } from '../src/orders/order-expiry.service';
 import { OrdersService } from '../src/orders/orders.service';
 import { PrismaModule } from '../src/prisma/prisma.module';
+import { PrismaService } from '../src/prisma/prisma.service';
 import { RefundGateway, type RefundRequest, type RefundResult } from '../src/refunds/refund-gateway';
+import { RefundReconciler } from '../src/refunds/refund-reconciler';
 import { RefundProcessor } from '../src/refunds/refund.processor';
 import type { RefundJobData } from '../src/refunds/refunds.service';
-import { createOrder, makeDue, pay, stockOf } from './setup/helpers';
+import { createOrder, makeDue, pay, sleep, stockOf } from './setup/helpers';
 import { createTestApp, resetDatabase, type TestContext } from './setup/test-app';
 
 /** Refund provider double: records calls, fails while `failuresLeft` > 0. */
@@ -38,6 +40,8 @@ let api: TestContext;
 let workerModule: TestingModule;
 let processor: RefundProcessor;
 let emails: EmailNotificationProcessor;
+let reconciler: RefundReconciler;
+let workerPrisma: PrismaService;
 const gateway = new FakeRefundGateway();
 const mailer = new FakeMailer();
 
@@ -48,6 +52,7 @@ beforeAll(async () => {
     providers: [
       OrdersService,
       RefundProcessor,
+      RefundReconciler,
       EmailNotificationProcessor,
       { provide: RefundGateway, useValue: gateway },
       { provide: Mailer, useValue: mailer },
@@ -55,6 +60,8 @@ beforeAll(async () => {
   }).compile();
   processor = workerModule.get(RefundProcessor);
   emails = workerModule.get(EmailNotificationProcessor);
+  reconciler = workerModule.get(RefundReconciler);
+  workerPrisma = workerModule.get(PrismaService);
 });
 
 beforeEach(async () => {
@@ -62,6 +69,7 @@ beforeEach(async () => {
   gateway.calls = [];
   gateway.failuresLeft = 0;
   mailer.sent = [];
+  vi.restoreAllMocks();
 });
 
 afterAll(async () => {
@@ -284,5 +292,62 @@ describe('refund processor (worker)', () => {
     expect(mailer.sent).toHaveLength(1);
     expect(mailer.sent[0]).toMatchObject({ to: 'alice@example.com', subject: expect.stringMatching(/^Refund for order #\d+ completed$/) });
     expect(mailer.sent[0]!.text).toContain('2 × Oak Writing Desk');
+  });
+});
+
+describe('stuck refunds', () => {
+  /** Moves a pending refund (and its outbox event) 11 minutes into the past. */
+  async function makeStale(orderId: string) {
+    await api.prisma.$executeRaw`UPDATE refunds SET requested_at = now() - interval '11 minutes' WHERE order_id = ${orderId}::uuid`;
+    await api.prisma.$executeRaw`UPDATE outbox_events SET created_at = now() - interval '11 minutes' WHERE aggregate_id = ${orderId}::uuid`;
+  }
+
+  it('never marks a refund failed when the provider succeeded but recording failed', async () => {
+    const order = await paidOrder();
+    const job = await refundJob(order.id);
+    vi.spyOn(workerPrisma, '$transaction').mockRejectedValueOnce(new Error('connection lost'));
+
+    await expect(processor.process(job, attempt(5))).rejects.toThrow('connection lost');
+
+    // Failing it would let the customer request (and receive) a second refund.
+    expect(await api.prisma.refund.findUniqueOrThrow({ where: { id: job.refundId } })).toMatchObject({
+      status: 'pending',
+      lastError: expect.stringContaining('Refunded by the provider, recording failed'),
+    });
+    expect((await orderRow(order.id)).paymentStatus).toBe('refund_pending');
+    await requestRefund(order.id).expect(200);
+  });
+
+  it('re-queues a stuck refund, which then completes with the same provider key', async () => {
+    const stockBefore = await stockOf(api, 'prod-oak-desk');
+    const order = await paidOrder();
+    const job = await refundJob(order.id);
+    vi.spyOn(workerPrisma, '$transaction').mockRejectedValueOnce(new Error('connection lost'));
+    await expect(processor.process(job, attempt(5))).rejects.toThrow();
+
+    expect(await reconciler.requeueStale()).toBe(0); // not stale after the default 10 min
+    // A short threshold instead of moving requested_at, which is part of the provider key.
+    const quick = new RefundReconciler(workerPrisma, { get: () => 300 } as unknown as ConfigService);
+    await sleep(350);
+    expect(await quick.requeueStale()).toBe(1);
+    expect(await quick.requeueStale()).toBe(0); // once per interval
+
+    const requeued = await api.prisma.outboxEvent.findFirstOrThrow({
+      where: { type: 'RefundRequested', publishedAt: null },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(requeued.payload).toEqual(job);
+
+    await processor.process(requeued.payload as unknown as RefundJobData, attempt(1));
+    expect((await orderRow(order.id)).paymentStatus).toBe('refunded');
+    expect(await stockOf(api, 'prod-oak-desk')).toBe(stockBefore);
+    expect(new Set(gateway.calls.map((c) => c.idempotencyKey)).size).toBe(1);
+  });
+
+  it('leaves settled refunds alone', async () => {
+    const order = await paidOrder();
+    await processor.process(await refundJob(order.id), attempt(1));
+    await makeStale(order.id);
+    expect(await reconciler.requeueStale()).toBe(0);
   });
 });

@@ -88,6 +88,7 @@ export function orderFixture(overrides: Partial<OrderDetail> = {}): OrderDetail 
     expiredAt: null,
     refundedAt: null,
     availableActions: ['pay'],
+    paymentInProgress: false,
     paymentAttempts: [],
     refund: null,
     notifications: [],

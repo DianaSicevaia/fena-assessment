@@ -2,10 +2,12 @@ import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } fro
 import { ConfigService } from '@nestjs/config';
 import { Queue, Worker } from 'bullmq';
 import { OrderExpiryService } from '../orders/order-expiry.service';
+import { RefundReconciler } from '../refunds/refund-reconciler';
 import { EXPIRE_ORDERS_JOB, MAINTENANCE_QUEUE, queuePrefix, redisConnection } from './queue-config';
 
 /**
- * Runs the order expiry sweep on a fixed interval, independently of API traffic.
+ * Runs the maintenance sweeps on a fixed interval, independently of API traffic: order
+ * expiry, and re-queueing of refunds stuck in `refund_pending` (RefundReconciler).
  *
  * BullMQ's job scheduler stores the schedule in Redis: however many worker instances
  * start, upserting the same scheduler id keeps a single schedule, and each tick's job
@@ -21,6 +23,7 @@ export class ExpiryScheduler implements OnApplicationBootstrap, OnApplicationShu
   constructor(
     private readonly config: ConfigService,
     private readonly expiry: OrderExpiryService,
+    private readonly refunds: RefundReconciler,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -39,7 +42,7 @@ export class ExpiryScheduler implements OnApplicationBootstrap, OnApplicationShu
       MAINTENANCE_QUEUE,
       async (job) => {
         if (job.name !== EXPIRE_ORDERS_JOB) return undefined;
-        return { expired: await this.expiry.expireDue() };
+        return { expired: await this.expiry.expireDue(), refundsRequeued: await this.refunds.requeueStale() };
       },
       { connection, prefix, concurrency: 1 },
     );

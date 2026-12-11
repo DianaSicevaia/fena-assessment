@@ -20,7 +20,6 @@ interface Session {
   setQuantity: (productId: string, quantity: number) => void;
   /** Sets these lines to these quantities, keeping the rest of the cart. */
   restoreItems: (items: CartItem[]) => void;
-  clearCart: () => void;
 }
 
 const EMAIL_KEY = 'fena.email';
@@ -124,13 +123,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const clearCart = useCallback(() => setCart([]), []);
-
   const restoreItems = useCallback((items: CartItem[]) => setCart((current) => withItems(current, items)), []);
 
   const value = useMemo(
-    () => ({ email, signIn, signOut, profile, cart, setQuantity, restoreItems, clearCart }),
-    [email, signIn, signOut, profile, cart, setQuantity, restoreItems, clearCart],
+    () => ({ email, signIn, signOut, profile, cart, setQuantity, restoreItems }),
+    [email, signIn, signOut, profile, cart, setQuantity, restoreItems],
   );
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

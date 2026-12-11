@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import type { CatalogProduct, CustomerProfile, OrderInput, Quote } from '../api/types';
@@ -131,5 +131,43 @@ describe('ShopPage', () => {
     expect(create.body).toEqual({ email: 'alice@example.com', items: [{ productId: 'prod-oak-desk', quantity: 1 }], couponCode: null });
     expect(create.headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/);
     expect(JSON.parse(localStorage.getItem('fena.cart.alice@example.com')!)).toEqual([]);
+  });
+
+  it('applies a coupon picked right after another was rejected (the old error is not applied to it)', async () => {
+    setup();
+    await userEvent.click(await screen.findByRole('button', { name: 'Add Oak Writing Desk to cart' }));
+    await cart().findByText('£418.80');
+    const furnitureChip = cart().getByRole('button', { name: /FURNITURE20/ });
+    await userEvent.type(cart().getByLabelText('Coupon code'), 'spring15');
+    await userEvent.click(cart().getByRole('button', { name: 'Apply' }));
+    await screen.findAllByText('This coupon has expired.');
+
+    // Synchronously, within the 250 ms debounce: the error on screen is still SPRING15's.
+    fireEvent.click(furnitureChip);
+
+    expect(await cart().findByText('−£69.80')).toBeInTheDocument();
+    expect(cart().getByLabelText('Coupon code')).toHaveValue('FURNITURE20');
+    expect(cart().queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('removes only the ordered items from the cart, keeping unavailable ones for later', async () => {
+    localStorage.setItem(
+      'fena.cart.alice@example.com',
+      JSON.stringify([
+        { productId: 'prod-oak-desk', quantity: 1 },
+        { productId: 'prod-sofa', quantity: 1 },
+      ]),
+    );
+    const requests = setup();
+    const placeOrder = await cart().findByRole('button', { name: /Place order — £418\.80/ });
+    await waitFor(() => expect(placeOrder).toBeEnabled());
+
+    await userEvent.click(placeOrder);
+
+    expect(await screen.findByText('navigated away')).toBeInTheDocument();
+    expect(requests.find((r) => r.method === 'POST' && r.path === '/orders')!.body).toMatchObject({
+      items: [{ productId: 'prod-oak-desk', quantity: 1 }],
+    });
+    expect(JSON.parse(localStorage.getItem('fena.cart.alice@example.com')!)).toEqual([{ productId: 'prod-sofa', quantity: 1 }]);
   });
 });

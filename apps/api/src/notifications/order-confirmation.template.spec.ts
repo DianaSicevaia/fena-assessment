@@ -34,6 +34,7 @@ const order: OrderDetailDto = {
   expiredAt: null,
   refundedAt: null,
   availableActions: ['refund'],
+  paymentInProgress: false,
   paymentAttempts: [],
   refund: null,
   notifications: [],

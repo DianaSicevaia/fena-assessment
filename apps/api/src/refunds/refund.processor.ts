@@ -59,7 +59,27 @@ export class RefundProcessor {
       throw err;
     }
 
-    return this.complete(job, result);
+    try {
+      return await this.complete(job, result);
+    } catch (err) {
+      // The provider has refunded but the result could not be recorded (e.g. database
+      // unavailable). Never mark this refund failed: the customer could then request it
+      // again and be refunded twice. Retrying is safe (same provider idempotency key), and
+      // after the last attempt RefundReconciler re-queues the still-pending refund.
+      if (isFinalAttempt(info)) {
+        this.logger.error(
+          `Refund for order ${job.orderId} succeeded at the provider (${result.providerReference}) but could not be recorded: ` +
+            `${errorMessage(err)} — left pending for the reconciler`,
+        );
+        await this.prisma.refund
+          .updateMany({
+            where: { id: refund.id, status: 'pending' },
+            data: { lastError: `Refunded by the provider, recording failed: ${errorMessage(err)}` },
+          })
+          .catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   private async complete(job: RefundJobData, result: RefundResult): Promise<RefundJobResult> {

@@ -8,6 +8,7 @@ import { EventPublisher } from '../outbox/event-publisher';
 import { OutboxRelay } from '../outbox/outbox-relay';
 import { PrismaModule } from '../prisma/prisma.module';
 import { RefundGateway, SimulatedRefundGateway } from '../refunds/refund-gateway';
+import { RefundReconciler } from '../refunds/refund-reconciler';
 import { RefundProcessor } from '../refunds/refund.processor';
 import { BullMqEventPublisher } from './bullmq-event-publisher';
 import { EmailConsumer } from './email.consumer';
@@ -20,7 +21,7 @@ import { RefundConsumer } from './refund.consumer';
  *
  *   outbox_events ──OutboxRelay──▶ BullMQ "notifications" ──EmailConsumer──▶ SMTP
  *                              └─▶ BullMQ "refunds" ──RefundConsumer──▶ refund provider
- *   BullMQ scheduler ──▶ "maintenance" ──ExpiryScheduler──▶ OrderExpiryService
+ *   BullMQ scheduler ──▶ "maintenance" ──ExpiryScheduler──▶ OrderExpiryService, RefundReconciler
  */
 @Module({
   imports: [ConfigModule.forRoot({ isGlobal: true }), PrismaModule],
@@ -35,6 +36,7 @@ import { RefundConsumer } from './refund.consumer';
     { provide: Mailer, useClass: SmtpMailer },
     RefundProcessor,
     RefundConsumer,
+    RefundReconciler,
     { provide: RefundGateway, useClass: SimulatedRefundGateway },
   ],
 })

@@ -10,6 +10,9 @@ export interface LockedOrder {
   customerEmail: string;
   totalMinor: number;
   currency: Currency;
+  /** Payment attempt currently with the provider, if any (see PaymentsService). */
+  paymentClaimId: string | null;
+  paymentClaimExpiresAt: Date | null;
 }
 
 /**
@@ -26,7 +29,9 @@ export async function lockOrder(tx: Db, orderId: string): Promise<LockedOrder> {
            customer_id          AS "customerId",
            customer_email       AS "customerEmail",
            total_minor          AS "totalMinor",
-           currency::text       AS "currency"
+           currency::text       AS "currency",
+           payment_claim_id::text   AS "paymentClaimId",
+           payment_claim_expires_at AS "paymentClaimExpiresAt"
       FROM orders
      WHERE id = ${orderId}::uuid
        FOR UPDATE`;

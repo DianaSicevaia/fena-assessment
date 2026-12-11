@@ -46,6 +46,8 @@ export class OrderExpiryService {
           FROM orders
          WHERE payment_status = ANY(CAST(${from} AS "PaymentStatus"[]))
            AND expires_at <= now()
+           -- a payment started inside the window is allowed to finish (PaymentsService claim)
+           AND (payment_claim_expires_at IS NULL OR payment_claim_expires_at <= now())
          ORDER BY expires_at
          LIMIT ${limit}
            FOR UPDATE SKIP LOCKED
@@ -54,6 +56,8 @@ export class OrderExpiryService {
          SET payment_status = CAST(${to.paymentStatus} AS "PaymentStatus"),
              order_status   = CAST(${to.orderStatus} AS "OrderStatus"),
              expired_at     = now(),
+             payment_claim_id = NULL,
+             payment_claim_expires_at = NULL,
              updated_at     = now(),
              version        = o.version + 1
         FROM due

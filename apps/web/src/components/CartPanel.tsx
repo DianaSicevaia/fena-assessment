@@ -17,9 +17,10 @@ import { ErrorMessage } from './ui';
  * computes money itself.
  */
 export function CartPanel({ profile, products }: { profile: CustomerProfile; products: CatalogProduct[] }) {
-  const { email, cart, clearCart } = useSession();
+  const { email, cart, setQuantity } = useSession();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const byId = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
   // Memoised so that the debounced quote input only changes when the cart really changes.
@@ -27,9 +28,16 @@ export function CartPanel({ profile, products }: { profile: CustomerProfile; pro
 
   // "Order these items again" on an expired order brings its coupon along (released on expiry,
   // so normally usable again; if not, the quote rejects it and it is reported like a typed one).
-  const reorderCoupon = (useLocation().state as Partial<ReorderState> | null)?.couponCode ?? null;
+  // It is taken once: the browser keeps history state across reloads and Back, so it is
+  // cleared right away, or a removed coupon would come back (even for another customer).
+  const [reorderCoupon] = useState(() => (location.state as Partial<ReorderState> | null)?.couponCode ?? null);
   const [couponInput, setCouponInput] = useState(reorderCoupon ?? '');
   const [appliedCoupon, setAppliedCoupon] = useState<string | null>(reorderCoupon);
+  useEffect(() => {
+    if ((location.state as Partial<ReorderState> | null)?.couponCode !== undefined) {
+      void navigate({ pathname: location.pathname, search: location.search }, { replace: true, state: null });
+    }
+  }, [location, navigate]);
   const [couponError, setCouponError] = useState<string | null>(null);
 
   const current = useMemo(() => ({ email: email!, items: orderable, couponCode: appliedCoupon }), [email, orderable, appliedCoupon]);
@@ -43,12 +51,14 @@ export function CartPanel({ profile, products }: { profile: CustomerProfile; pro
   });
 
   // A rejected coupon is reported next to the field and the totals are recalculated without it.
+  // Only when the failed quote was for this very coupon: right after switching coupons the
+  // error on screen still belongs to the previous (debounced) one.
   useEffect(() => {
-    if (appliedCoupon && quote.isError && isCouponError(quote.error)) {
+    if (appliedCoupon && input.couponCode === appliedCoupon && quote.isError && isCouponError(quote.error)) {
       setCouponError(errorMessage(quote.error));
       setAppliedCoupon(null);
     }
-  }, [quote.isError, quote.error, appliedCoupon]);
+  }, [quote.isError, quote.error, appliedCoupon, input.couponCode]);
 
   // One Idempotency-Key per checkout: clicking "Place order" again after a lost response
   // returns the same order instead of creating a second one. A changed cart is a new checkout.
@@ -67,7 +77,8 @@ export function CartPanel({ profile, products }: { profile: CustomerProfile; pro
       void queryClient.invalidateQueries({ queryKey: ['products'] });
       void queryClient.invalidateQueries({ queryKey: ['customer'] });
       void queryClient.invalidateQueries({ queryKey: ['orders'] });
-      clearCart();
+      // Only what was ordered leaves the cart; unavailable lines stay for later.
+      order.items.forEach((i) => setQuantity(i.productId, 0));
       setAppliedCoupon(null);
       void navigate(`/orders/${order.id}`);
     },

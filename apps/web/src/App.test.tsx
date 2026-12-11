@@ -138,6 +138,19 @@ describe('order again after expiry', () => {
     expect(requests.some((r) => r.method === 'POST' && r.path === '/orders')).toBe(false); // the customer still decides
   });
 
+  it('applies the coupon once: it does not come back after signing out and in again', async () => {
+    setup({ url: `/orders/${expiredOrder.id}`, email: 'alice@example.com' });
+    await userEvent.click(await screen.findByRole('button', { name: 'Order these items again' }));
+    expect(await cart().findByLabelText('Coupon code')).toHaveValue('FURNITURE20');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Add Oak Writing Desk to cart' }));
+    await userEvent.type(await cart().findByLabelText('Email'), 'alice@example.com');
+    await userEvent.click(cart().getByRole('button', { name: 'Go to checkout' }));
+
+    expect(await cart().findByLabelText('Coupon code')).toHaveValue('');
+  });
+
   it("is not offered on someone else's order", async () => {
     expiredOrder.customer = { name: 'Other', email: 'other@example.com' };
     try {

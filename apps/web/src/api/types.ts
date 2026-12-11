@@ -132,6 +132,8 @@ export interface OrderDetail {
   expiredAt: string | null;
   refundedAt: string | null;
   availableActions: OrderAction[];
+  /** Another payment attempt (e.g. in another tab) is with the provider right now. */
+  paymentInProgress: boolean;
   paymentAttempts: {
     id: string;
     outcome: 'succeeded' | 'failed';
